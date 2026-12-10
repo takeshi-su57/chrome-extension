@@ -1,0 +1,29 @@
+# Dependencies
+node_modules
+
+# WXT / build output
+.output
+.wxt
+stats.html
+stats-*.json
+web-ext.config.ts
+
+# Test output
+coverage
+
+# Logs
+*.log
+npm-debug.log*
+
+# Env
+.env
+.env.*
+!.env.example
+
+# Editor
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea
+.DS_Store
+*.sw?
