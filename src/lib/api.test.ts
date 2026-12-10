@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { graphqlHttpUrl, graphqlWsUrl, signInWithPassword } from './api';
+import { graphqlHttpUrl, graphqlWsUrl, publishBrowserShare, signInWithPassword } from './api';
 
 describe('GraphQL URLs', () => {
   it('maps https to wss and http to ws', () => {
@@ -35,5 +35,30 @@ describe('signInWithPassword', () => {
     await expect(
       signInWithPassword('https://api.example.com', 'a@b.c', 'bad', fetchImpl),
     ).rejects.toThrow('Wrong email or password.');
+  });
+});
+
+describe('publishBrowserShare', () => {
+  it('posts the input with the bearer token', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(Response.json({ data: { publishBrowserShare: true } }));
+    const input = { sharing: false, tabs: [] };
+    await publishBrowserShare('https://api.example.com', 'jwt', input, fetchImpl);
+    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://api.example.com/graphql');
+    expect((init.headers as Record<string, string>).authorization).toBe('Bearer jwt');
+    const body = JSON.parse(init.body as string) as { query: string; variables: unknown };
+    expect(body.query).toContain('publishBrowserShare(input: $input)');
+    expect(body.variables).toEqual({ input });
+  });
+
+  it('throws the server error message', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(Response.json({ errors: [{ message: 'Forbidden' }] }));
+    await expect(
+      publishBrowserShare('https://api.example.com', 'jwt', { sharing: true, tabs: [] }, fetchImpl),
+    ).rejects.toThrow('Forbidden');
   });
 });
