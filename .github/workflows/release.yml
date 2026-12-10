@@ -1,25 +1,33 @@
 name: Release
 
-# Two ways to release (see docs/releasing.md):
-#   1. Actions → Release → Run workflow, pick patch / minor / major.
-#      The workflow bumps package.json on main, tags vX.Y.Z and releases.
-#   2. Push a version tag yourself: npm version patch && git push --follow-tags
-# Either way it builds, tests, signs the .crx, creates a GitHub Release and
-# publishes the update site (GitHub Pages) that installed copies poll.
+# Fully automatic: every push to main (a merged PR) releases a new version.
+# Installed copies poll the update site and update themselves.
+# See docs/releasing.md.
+#
+# Order matters: build, test and sign first; only then commit the version
+# bump, tag and publish. A failed run leaves main, tags and the update site
+# untouched, so re-running it is always safe.
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/dependabot.yml'
+      - '.vscode/**'
   workflow_dispatch:
     inputs:
       bump:
-        description: Version bump
+        description: Version bump (auto = from commit messages)
         type: choice
-        options: [patch, minor, major]
-        default: patch
-  push:
-    tags: ['v*.*.*']
+        options: [auto, patch, minor, major]
+        default: auto
 
 permissions:
   contents: read
 
+# One release at a time. A run waiting behind another is replaced by a newer
+# one, which releases everything merged in between.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -28,75 +36,73 @@ env:
   EXPECTED_EXTENSION_ID: lfmjgdoppdeaehdcgoimjnepdgdkoalp
 
 jobs:
-  # Only for "Run workflow": bump the version on main and push the tag.
-  # (A push made with GITHUB_TOKEN does not start other workflows, so this
-  # tag does not start a second release run; the build job below does it.)
-  version:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    outputs:
-      tag: ${{ steps.bump.outputs.tag }}
-    steps:
-      - name: Only from main
-        if: github.ref != 'refs/heads/main'
-        run: |
-          echo "::error::Run the release from main, not $GITHUB_REF_NAME"
-          exit 1
-      - uses: actions/checkout@v7
-        with:
-          ref: main
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-      - id: bump
-        env:
-          BUMP: ${{ inputs.bump }}
-        run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          tag="$(npm version "$BUMP" -m 'chore(release): %s')"
-          git push origin HEAD:main "$tag"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
-  build:
-    needs: version
-    # Runs after the version job, or on its own for a pushed tag (version skipped).
-    if: ${{ !failure() && !cancelled() }}
+  release:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
-    env:
-      TAG: ${{ needs.version.outputs.tag || github.ref_name }}
+    outputs:
+      released: ${{ steps.publish.outputs.released }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG }}
+          ref: main
+          fetch-depth: 0 # tags and history, to pick the version bump
       - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci
 
-      - name: Tag must match package.json version
+      - name: Pick the version bump
+        id: plan
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
         run: |
-          version="v$(node -p "require('./package.json').version")"
-          if [ "$version" != "$TAG" ]; then
-            echo "::error::Tag $TAG does not match package.json $version"
-            exit 1
+          last="$(git describe --tags --match 'v*.*.*' --abbrev=0 2>/dev/null || true)"
+          range="${last:+$last..}HEAD"
+          # Commits since the last release, without our own release commits.
+          subjects="$(git log --format=%s "$range" | grep -v '^chore(release): ' || true)"
+          if [ -z "$subjects" ]; then
+            echo "Nothing new since ${last:-the start}; no release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          bump="$INPUT_BUMP"
+          if [ "$bump" = auto ]; then
+            # Conventional commits: "type!:" or BREAKING CHANGE -> major,
+            # feat -> minor, anything else -> patch.
+            bodies="$(git log --format=%B "$range")"
+            if printf '%s\n' "$subjects" | grep -qE '^[a-z]+(\([^)]*\))?!:' \
+              || printf '%s\n' "$bodies" | grep -q 'BREAKING CHANGE'; then
+              bump='major'
+            elif printf '%s\n' "$subjects" | grep -qE '^feat(\([^)]*\))?:'; then
+              bump='minor'
+            else
+              bump='patch'
+            fi
+          fi
+          echo "Last release: ${last:-none}. Bump: $bump."
+          echo "bump=$bump" >> "$GITHUB_OUTPUT"
 
-      - run: npm run check
-      - run: npm run zip
-      - name: Smoke test in Chrome
+      - name: Set the new version (not committed yet)
+        if: steps.plan.outputs.skip != 'true'
+        id: version
         run: |
+          tag="$(npm version '${{ steps.plan.outputs.bump }}' --no-git-tag-version)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag"
+
+      - name: Check, build and smoke test
+        if: steps.plan.outputs.skip != 'true'
+        run: |
+          npm run check
+          npm run zip
           npx puppeteer browsers install chrome
           npm run test:e2e
 
       - name: Sign the .crx and write the update manifest
+        if: steps.plan.outputs.skip != 'true'
         env:
           CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
           RELEASE_BASE_URL: https://takeshi-su57.github.io/chrome-extension/
@@ -110,21 +116,39 @@ jobs:
           CRX_PRIVATE_KEY_PATH="$key" npm run pack
           rm -f "$key"
 
-      - name: GitHub Release
+      # Everything passed: now record the version on main and publish.
+      # A push made with GITHUB_TOKEN does not start workflows, so this
+      # commit does not trigger another release.
+      - name: Commit, tag and create the GitHub Release
+        if: steps.plan.outputs.skip != 'true'
+        id: publish
         env:
+          TAG: ${{ steps.version.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am "chore(release): $TAG"
+          git tag "$TAG"
+          if ! git push --atomic origin HEAD:main "$TAG"; then
+            # Someone merged while we built. Their push started a newer run,
+            # which releases everything; this one stops without publishing.
+            echo "::warning::main moved during the release; the newer run releases instead."
+            exit 0
+          fi
           gh release create "$TAG" \
             .output/release/*.crx .output/*-chrome.zip \
             --title "$TAG" --generate-notes --verify-tag
+          echo "released=true" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-pages-artifact@v5
+      - if: steps.publish.outputs.released == 'true'
+        uses: actions/upload-pages-artifact@v5
         with:
           path: .output/release
 
   deploy:
-    needs: build
-    if: ${{ !failure() && !cancelled() }}
+    needs: release
+    if: needs.release.outputs.released == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

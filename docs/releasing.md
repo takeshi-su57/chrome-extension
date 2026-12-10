@@ -14,31 +14,24 @@ key, so it never changes as long as the same key signs every release.
 
 ## Release a new version
 
-**From GitHub (usual):** Actions → **Release** → **Run workflow** → pick
-`patch`, `minor` or `major` → Run. Or from a terminal:
+Nothing to do: **every merge to main releases a new version.**
+`.github/workflows/release.yml`:
 
-```bash
-gh workflow run release.yml -f bump=patch
-```
-
-The workflow bumps `package.json` on main (commit `chore(release): vX.Y.Z`
-by github-actions[bot]), pushes the tag, then releases.
-
-**From a terminal (also works):** `npm version patch && git push --follow-tags`.
-A pushed `vX.Y.Z` tag starts the same release.
-
-Either way, `.github/workflows/release.yml`:
-
-1. checks the tag matches `package.json`, then runs typecheck, lint, format,
-   unit tests, the production build and the Chrome smoke test,
-2. signs `luckyplans-<version>.crx` with the `CRX_PRIVATE_KEY` secret and
+1. picks the version bump from the commit messages since the last release
+   (conventional commits): `feat:` → minor, `type!:` or `BREAKING CHANGE` →
+   major, anything else (`fix:`, `chore:`, ...) → patch,
+2. runs typecheck, lint, format, unit tests, the production build and the
+   Chrome smoke test with the new version,
+3. signs `luckyplans-<version>.crx` with the `CRX_PRIVATE_KEY` secret and
    checks the key still gives the expected extension ID,
-3. creates a GitHub Release with the `.crx` and the zip,
-4. publishes the update site (`updates.xml`, the `.crx`) to GitHub Pages.
+4. only then commits `chore(release): vX.Y.Z` to main (as github-actions[bot]),
+   tags it, creates a GitHub Release with the `.crx` and the zip,
+5. publishes the update site (`updates.xml`, the `.crx`) to GitHub Pages.
 
-If a run fails after the version was bumped, fix the cause and use **Re-run
-failed jobs** on that run: running the workflow again would bump the version a
-second time.
+A failed run changes nothing (no commit, no tag, no release), so fix the cause
+and re-run it, or just merge the fix. Changes that only touch docs (`*.md`,
+`docs/`) do not release. To release by hand, or force a bump size: Actions →
+**Release** → **Run workflow**, or `gh workflow run release.yml -f bump=minor`.
 
 Installed copies pick the new version up at their next update check (Chrome
 checks every few hours and at start-up). Once downloaded, the extension

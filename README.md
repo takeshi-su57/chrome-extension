@@ -105,9 +105,9 @@ When page reading or actions come, add them in this order:
 
 ## Releasing
 
-Releases are self-hosted (no Chrome Web Store): Actions → **Release** → **Run
-workflow** (pick patch / minor / major) bumps the version, builds, signs and
-publishes the update site, and installed copies update themselves. Machine setup, the signing key and the
+Releases are automatic and self-hosted (no Chrome Web Store): every merge to
+main bumps the version, builds, tests, signs and publishes the update site,
+and installed copies update themselves. Machine setup, the signing key and the
 details are in [docs/releasing.md](docs/releasing.md).
 
 CI (`.github/workflows/ci.yml`) runs on every push and PR: typecheck, lint,
