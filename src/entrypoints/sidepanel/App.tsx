@@ -54,7 +54,7 @@ export function App() {
             {ping === null
               ? 'Checking…'
               : ping.ok
-                ? `Reachable (${String(ping.latencyMs)} ms)`
+                ? `Reachable (HTTP ${String(ping.status)}, ${String(ping.latencyMs)} ms)`
                 : `Not reachable${ping.status ? ` (HTTP ${String(ping.status)})` : ''}`}
           </p>
           <div className="mt-3 flex gap-2">

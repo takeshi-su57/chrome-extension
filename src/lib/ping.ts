@@ -1,6 +1,10 @@
 import type { PingResult } from './messaging';
 
-/** Checks that a server answers at all. Any HTTP response counts as reachable. */
+/**
+ * Checks that a server answers. Any response below 500 counts as up: an API
+ * often has nothing at `/` and answers 404, which still proves it is running.
+ * 5xx (for example 502 from the proxy while the app is down) counts as down.
+ */
 export async function pingServer(
   serverUrl: string,
   { timeoutMs = 5000, fetchImpl = fetch }: { timeoutMs?: number; fetchImpl?: typeof fetch } = {},
@@ -13,7 +17,11 @@ export async function pingServer(
       credentials: 'omit',
       signal: AbortSignal.timeout(timeoutMs),
     });
-    return { ok: res.ok, status: res.status, latencyMs: Math.round(performance.now() - started) };
+    return {
+      ok: res.status < 500,
+      status: res.status,
+      latencyMs: Math.round(performance.now() - started),
+    };
   } catch (err) {
     return {
       ok: false,
