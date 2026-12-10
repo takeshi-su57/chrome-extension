@@ -26,7 +26,7 @@ New-Item -ItemType Directory -Force -Path $hostDir | Out-Null
 Invoke-WebRequest -Uri ($BaseUrl + 'native-host.ps1') -OutFile (Join-Path $hostDir 'native-host.ps1')
 Set-Content -Path (Join-Path $hostDir 'native-host.cmd') -Encoding Ascii -Value @(
   '@echo off',
-  "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"%~dp0native-host.ps1`" -BaseUrl $BaseUrl %*"
+  "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"%~dp0native-host.ps1`" -BaseUrl $BaseUrl"
 )
 $hostManifest = Join-Path $hostDir 'xyz.luckyplans.updater.json'
 @{
