@@ -50,6 +50,14 @@ try {
     Copy-Item -Path (Join-Path $staging 'manifest.json') -Destination $manifestPath -Force
 
     Write-Log "Updated $(if ($installed) { $installed } else { 'nothing' }) -> $($latest.version)."
+
+    # Keep the helper scripts current too (best effort).
+    foreach ($pair in @(@('update.ps1', $Root), @('native-host.ps1', (Join-Path $Root 'native-host')))) {
+      if (Test-Path $pair[1]) {
+        try { Invoke-WebRequest -Uri ($BaseUrl + $pair[0]) -OutFile (Join-Path $pair[1] $pair[0]) }
+        catch { Write-Log "Could not refresh $($pair[0]): $($_.Exception.Message)" }
+      }
+    }
   }
   finally {
     Remove-Item -Recurse -Force -Path $work -ErrorAction SilentlyContinue

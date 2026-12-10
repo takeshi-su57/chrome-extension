@@ -1,5 +1,7 @@
 import { defineExtensionMessaging } from '@webext-core/messaging';
 
+import type { UpdateInfo, UpdateNowResult } from './updates';
+
 export interface ExtensionStatus {
   version: string;
   serverUrl: string;
@@ -27,6 +29,8 @@ interface ProtocolMap {
   pingServer(): PingResult;
   signIn(data: { email: string; password: string }): SignInResponse;
   signOut(): void;
+  getUpdateInfo(): UpdateInfo;
+  updateNow(): UpdateNowResult;
 }
 
 export const { sendMessage, onMessage } = defineExtensionMessaging<ProtocolMap>();

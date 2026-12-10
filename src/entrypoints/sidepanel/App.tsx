@@ -4,6 +4,7 @@ import { browser } from 'wxt/browser';
 import { Header } from '@/components/Header';
 import { SignInForm } from '@/components/SignInForm';
 import { StatusStreamCard } from '@/components/StatusStreamCard';
+import { VersionCard } from '@/components/VersionCard';
 import { sendMessage, type ExtensionStatus, type PingResult } from '@/lib/messaging';
 
 function loadAll() {
@@ -111,6 +112,7 @@ export function App() {
             <SignInForm onSignedIn={() => void refreshStatus()} />
           </section>
         ) : null}
+        <VersionCard />
         <p className="text-xs text-neutral-500">
           Version {status?.version ?? '…'}. Page reading and actions are not built yet.
         </p>
