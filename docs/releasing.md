@@ -141,8 +141,11 @@ Nothing to do: **every merge to main releases a new version.**
 5. publishes the update site to GitHub Pages.
 
 A failed run changes nothing (no commit, no tag, no release), so fix the cause
-and re-run it, or just merge the fix. Changes that only touch docs (`*.md`,
-`docs/`) do not release. To release by hand, or force a bump size: Actions →
+and re-run it, or just merge the fix. Every merge starts a run, but one where
+nothing besides docs (`*.md`, `docs/`) changed since the last release skips
+without releasing. Runs go one at a time: if main moves while a run builds
+(another merge), that run stops and the next run releases everything. To
+release by hand, or force a bump size: Actions →
 **Release** → **Run workflow**, or `gh workflow run release.yml -f bump=minor`.
 
 ## The signing key
