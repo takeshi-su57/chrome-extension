@@ -1,7 +1,7 @@
 import { storage } from 'wxt/utils/storage';
 
 export const DEFAULT_SERVER_URL =
-  import.meta.env.WXT_DEFAULT_SERVER_URL ?? 'https://app.luckyplans.xyz';
+  import.meta.env.WXT_DEFAULT_SERVER_URL ?? 'https://v0.api.luckyplans.xyz';
 
 /** The LuckyPlans server this extension talks to. Synced across the user's Chrome profiles. */
 export const serverUrlItem = storage.defineItem<string>('sync:serverUrl', {

@@ -13,6 +13,19 @@ describe('pingServer', () => {
     );
   });
 
+  it('counts a 404 at the root as up, and a 5xx as down', async () => {
+    const notFound = vi.fn().mockResolvedValue(new Response(null, { status: 404 }));
+    expect(await pingServer('https://api.example.com', { fetchImpl: notFound })).toMatchObject({
+      ok: true,
+      status: 404,
+    });
+    const badGateway = vi.fn().mockResolvedValue(new Response(null, { status: 502 }));
+    expect(await pingServer('https://api.example.com', { fetchImpl: badGateway })).toMatchObject({
+      ok: false,
+      status: 502,
+    });
+  });
+
   it('reports a network failure without throwing', async () => {
     const fetchImpl = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
     const result = await pingServer('https://down.example.com', { fetchImpl });
