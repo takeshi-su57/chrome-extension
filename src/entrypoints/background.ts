@@ -4,6 +4,7 @@ import { defineBackground } from 'wxt/utils/define-background';
 import { signInWithPassword } from '@/lib/api';
 import { onMessage } from '@/lib/messaging';
 import { pingServer } from '@/lib/ping';
+import { hasNewerBuildOnDisk } from '@/lib/self-update';
 import { sessionFor, sessionItem } from '@/lib/session';
 import { serverUrlItem } from '@/lib/settings';
 import { startStatusStream, type StatusStream } from '@/lib/status-stream';
@@ -15,6 +16,31 @@ import { STATUS_STREAM_PORT, type StreamCommand, type StreamEvent } from '@/lib/
 export default defineBackground(() => {
   // Clicking the toolbar icon opens the side panel (the main UI).
   void browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+
+  // Self-hosted updates (docs/releasing.md): Chrome downloads a new version
+  // but only switches to it once no extension page is open. The side panel
+  // may stay open for hours, so apply the update at once.
+  browser.runtime.onUpdateAvailable.addListener(() => {
+    browser.runtime.reload();
+  });
+
+  // Unpacked install (Windows): a scheduled task copies each release into
+  // the folder; reload when the folder holds a newer build.
+  const SELF_UPDATE_ALARM = 'self-update-check';
+  void browser.management.getSelf().then((self) => {
+    if (self.installType !== 'development') return;
+    void browser.alarms.create(SELF_UPDATE_ALARM, { periodInMinutes: 5, delayInMinutes: 1 });
+  });
+  browser.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name !== SELF_UPDATE_ALARM) return;
+    void hasNewerBuildOnDisk({
+      runningVersion: browser.runtime.getManifest().version,
+      // manifest.json is not in WXT's typed public paths, but it is served.
+      manifestUrl: new URL('/manifest.json', location.origin).toString(),
+    }).then((newer) => {
+      if (newer) browser.runtime.reload();
+    });
+  });
 
   browser.runtime.onInstalled.addListener(({ reason }) => {
     if (reason === 'install') void browser.runtime.openOptionsPage();

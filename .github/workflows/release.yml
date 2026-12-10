@@ -1,0 +1,162 @@
+name: Release
+
+# Fully automatic: every push to main (a merged PR) releases a new version.
+# Installed copies poll the update site and update themselves.
+# See docs/releasing.md.
+#
+# Order matters: build, test and sign first; only then commit the version
+# bump, tag and publish. A failed run leaves main, tags and the update site
+# untouched, so re-running it is always safe.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/dependabot.yml'
+      - '.vscode/**'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (auto = from commit messages)
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+
+permissions:
+  contents: read
+
+# One release at a time. A run waiting behind another is replaced by a newer
+# one, which releases everything merged in between.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  EXPECTED_EXTENSION_ID: lfmjgdoppdeaehdcgoimjnepdgdkoalp
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      released: ${{ steps.publish.outputs.released }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0 # tags and history, to pick the version bump
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+
+      - name: Pick the version bump
+        id: plan
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          last="$(git describe --tags --match 'v*.*.*' --abbrev=0 2>/dev/null || true)"
+          range="${last:+$last..}HEAD"
+          # Commits since the last release, without our own release commits.
+          subjects="$(git log --format=%s "$range" | grep -v '^chore(release): ' || true)"
+          if [ -z "$subjects" ]; then
+            echo "Nothing new since ${last:-the start}; no release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          bump="$INPUT_BUMP"
+          if [ "$bump" = auto ]; then
+            # Conventional commits: "type!:" or BREAKING CHANGE -> major,
+            # feat -> minor, anything else -> patch.
+            bodies="$(git log --format=%B "$range")"
+            if printf '%s\n' "$subjects" | grep -qE '^[a-z]+(\([^)]*\))?!:' \
+              || printf '%s\n' "$bodies" | grep -q 'BREAKING CHANGE'; then
+              bump='major'
+            elif printf '%s\n' "$subjects" | grep -qE '^feat(\([^)]*\))?:'; then
+              bump='minor'
+            else
+              bump='patch'
+            fi
+          fi
+          echo "Last release: ${last:-none}. Bump: $bump."
+          echo "bump=$bump" >> "$GITHUB_OUTPUT"
+
+      - name: Set the new version (not committed yet)
+        if: steps.plan.outputs.skip != 'true'
+        id: version
+        run: |
+          tag="$(npm version '${{ steps.plan.outputs.bump }}' --no-git-tag-version)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag"
+
+      - name: Check, build and smoke test
+        if: steps.plan.outputs.skip != 'true'
+        run: |
+          npm run check
+          npm run zip
+          npx puppeteer browsers install chrome
+          npm run test:e2e
+
+      - name: Sign the .crx and write the update manifest
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
+          RELEASE_BASE_URL: https://takeshi-su57.github.io/chrome-extension/
+        run: |
+          if [ -z "$CRX_PRIVATE_KEY" ]; then
+            echo "::error::Repository secret CRX_PRIVATE_KEY is not set (see docs/releasing.md)"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/crx-key.pem"
+          (umask 077; printf '%s\n' "$CRX_PRIVATE_KEY" > "$key")
+          CRX_PRIVATE_KEY_PATH="$key" npm run pack
+          rm -f "$key"
+
+      # Everything passed: now record the version on main and publish.
+      # A push made with GITHUB_TOKEN does not start workflows, so this
+      # commit does not trigger another release.
+      - name: Commit, tag and create the GitHub Release
+        if: steps.plan.outputs.skip != 'true'
+        id: publish
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am "chore(release): $TAG"
+          git tag "$TAG"
+          if ! git push --atomic origin HEAD:main "$TAG"; then
+            # Someone merged while we built. Their push started a newer run,
+            # which releases everything; this one stops without publishing.
+            echo "::warning::main moved during the release; the newer run releases instead."
+            exit 0
+          fi
+          gh release create "$TAG" \
+            .output/release/*.crx .output/*-chrome.zip \
+            --title "$TAG" --generate-notes --verify-tag
+          echo "released=true" >> "$GITHUB_OUTPUT"
+
+      - if: steps.publish.outputs.released == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: .output/release
+
+  deploy:
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

@@ -5,7 +5,8 @@ is a lot of power, so these rules hold from the first commit.
 
 ## Permissions
 
-- Ask for the least. The manifest grants only `storage`, `sidePanel` and the
+- Ask for the least. The manifest grants only `storage`, `sidePanel`,
+  `alarms` (the 5-minute self-update check for unpacked installs) and the
   LuckyPlans server origin. Nothing else is granted on install.
 - Prefer runtime permissions. New host access goes in
   `optional_host_permissions` and is requested from a user click
