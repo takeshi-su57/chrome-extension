@@ -105,6 +105,11 @@ When page reading or actions come, add them in this order:
 
 ## Releasing
 
-`npm run zip` produces `.output/luckyplans-chrome-extension-<version>-chrome.zip`.
-CI builds the same zip on every push and keeps it as a workflow artifact.
-Bump `version` in `package.json` before uploading to the Chrome Web Store.
+Releases are tag-driven and self-hosted (no Chrome Web Store): `npm version
+patch && git push --follow-tags` builds, signs and publishes the update site,
+and installed copies update themselves. Machine setup, the signing key and the
+details are in [docs/releasing.md](docs/releasing.md).
+
+CI (`.github/workflows/ci.yml`) runs on every push and PR: typecheck, lint,
+format check, unit tests, production zip, and a smoke test that loads the
+build into a real Chrome (`npm run test:e2e`).

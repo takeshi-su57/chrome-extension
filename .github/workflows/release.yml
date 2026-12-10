@@ -1,0 +1,87 @@
+name: Release
+
+# Push a version tag to release:  npm version patch && git push --follow-tags
+# Builds, tests, signs the .crx, creates a GitHub Release and publishes the
+# update site (GitHub Pages) that installed copies poll for updates.
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  EXPECTED_EXTENSION_ID: lfmjgdoppdeaehdcgoimjnepdgdkoalp
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+
+      - name: Tag must match package.json version
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json $version"
+            exit 1
+          fi
+
+      - run: npm run check
+      - run: npm run zip
+      - name: Smoke test in Chrome
+        run: |
+          npx puppeteer browsers install chrome
+          npm run test:e2e
+
+      - name: Sign the .crx and write the update manifest
+        env:
+          CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
+          RELEASE_BASE_URL: https://takeshi-su57.github.io/chrome-extension/
+        run: |
+          if [ -z "$CRX_PRIVATE_KEY" ]; then
+            echo "::error::Repository secret CRX_PRIVATE_KEY is not set (see docs/releasing.md)"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/crx-key.pem"
+          (umask 077; printf '%s\n' "$CRX_PRIVATE_KEY" > "$key")
+          CRX_PRIVATE_KEY_PATH="$key" npm run pack
+          rm -f "$key"
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            .output/release/*.crx .output/*-chrome.zip \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: .output/release
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

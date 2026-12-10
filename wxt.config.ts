@@ -2,6 +2,14 @@ import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'wxt';
 
 // https://wxt.dev/api/config.html
+/**
+ * Where installed copies look for updates (self-hosted, not the Chrome Web
+ * Store). The release workflow publishes updates.xml and the signed .crx to
+ * GitHub Pages. See docs/releasing.md.
+ */
+export const RELEASE_BASE_URL =
+  process.env.RELEASE_BASE_URL ?? 'https://takeshi-su57.github.io/chrome-extension/';
+
 export default defineConfig({
   srcDir: 'src',
   // Explicit imports only (from 'wxt/browser', 'wxt/utils/*'): easier to read and grep.
@@ -29,6 +37,7 @@ export default defineConfig({
     action: {
       default_title: 'Open LuckyPlans',
     },
+    update_url: `${RELEASE_BASE_URL}updates.xml`,
   },
   vite: () => ({
     plugins: [tailwindcss()],

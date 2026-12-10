@@ -16,6 +16,13 @@ export default defineBackground(() => {
   // Clicking the toolbar icon opens the side panel (the main UI).
   void browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 
+  // Self-hosted updates (docs/releasing.md): Chrome downloads a new version
+  // but only switches to it once no extension page is open. The side panel
+  // may stay open for hours, so apply the update at once.
+  browser.runtime.onUpdateAvailable.addListener(() => {
+    browser.runtime.reload();
+  });
+
   browser.runtime.onInstalled.addListener(({ reason }) => {
     if (reason === 'install') void browser.runtime.openOptionsPage();
   });
