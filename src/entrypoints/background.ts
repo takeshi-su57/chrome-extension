@@ -1,12 +1,16 @@
 import { browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
 
+import { signInWithPassword } from '@/lib/api';
 import { onMessage } from '@/lib/messaging';
 import { pingServer } from '@/lib/ping';
+import { sessionFor, sessionItem } from '@/lib/session';
 import { serverUrlItem } from '@/lib/settings';
+import { startStatusStream, type StatusStream } from '@/lib/status-stream';
+import { STATUS_STREAM_PORT, type StreamCommand, type StreamEvent } from '@/lib/stream-protocol';
 
 // MV3 service worker. Chrome stops it when idle, so keep no state in
-// memory: anything that must survive goes to storage. Register every
+// memory that must survive: anything lasting goes to storage. Register every
 // listener synchronously at the top level of main().
 export default defineBackground(() => {
   // Clicking the toolbar icon opens the side panel (the main UI).
@@ -16,10 +20,96 @@ export default defineBackground(() => {
     if (reason === 'install') void browser.runtime.openOptionsPage();
   });
 
-  onMessage('getStatus', async () => ({
-    version: browser.runtime.getManifest().version,
-    serverUrl: await serverUrlItem.getValue(),
-  }));
+  onMessage('getStatus', async () => {
+    const serverUrl = await serverUrlItem.getValue();
+    const session = await sessionFor(serverUrl);
+    return {
+      version: browser.runtime.getManifest().version,
+      serverUrl,
+      signedInAs: session ? { email: session.email, displayName: session.displayName } : null,
+    };
+  });
 
   onMessage('pingServer', async () => pingServer(await serverUrlItem.getValue()));
+
+  onMessage('signIn', async ({ data }) => {
+    const serverUrl = await serverUrlItem.getValue();
+    try {
+      const result = await signInWithPassword(serverUrl, data.email, data.password);
+      if (result.status !== 'Active' || !result.accessToken) {
+        return { ok: false, error: signInRefusal(result.status) };
+      }
+      await sessionItem.setValue({
+        serverUrl,
+        email: data.email,
+        displayName: result.displayName,
+        accessToken: result.accessToken,
+      });
+      return { ok: true, displayName: result.displayName };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: message === 'Unauthorized' ? signInRefusal('') : message };
+    }
+  });
+
+  onMessage('signOut', async () => {
+    await sessionItem.setValue(null);
+  });
+
+  // Live status stream: one WebSocket subscription per connected UI port.
+  browser.runtime.onConnect.addListener((port) => {
+    if (port.name !== STATUS_STREAM_PORT) return;
+    // Only our own extension pages may open the stream (not content scripts,
+    // which run inside web pages).
+    const ownPages = browser.runtime.getURL('/');
+    if (port.sender?.id !== browser.runtime.id || !port.sender.url?.startsWith(ownPages)) {
+      port.disconnect();
+      return;
+    }
+
+    let stream: StatusStream | null = null;
+    const emit = (event: StreamEvent) => {
+      try {
+        port.postMessage(event);
+      } catch {
+        // The page went away; onDisconnect stops the stream.
+      }
+    };
+
+    port.onMessage.addListener((message: StreamCommand) => {
+      if (message.type === 'stop') {
+        stream?.stop();
+        stream = null;
+        return;
+      }
+      if (stream) return;
+      void (async () => {
+        const serverUrl = await serverUrlItem.getValue();
+        const session = await sessionFor(serverUrl);
+        if (!session) {
+          emit({ type: 'state', state: 'error', error: 'Sign in first.' });
+          return;
+        }
+        stream = startStatusStream(serverUrl, session.accessToken, emit);
+      })();
+    });
+
+    port.onDisconnect.addListener(() => {
+      stream?.stop();
+      stream = null;
+    });
+  });
 });
+
+function signInRefusal(status: string): string {
+  switch (status) {
+    case 'Pending':
+      return 'This account is waiting for an admin to approve it.';
+    case 'Rejected':
+      return 'This account was not approved.';
+    case 'Suspended':
+      return 'This account is suspended.';
+    default:
+      return 'Wrong email or password.';
+  }
+}

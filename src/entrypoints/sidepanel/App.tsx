@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { browser } from 'wxt/browser';
 
 import { Header } from '@/components/Header';
+import { SignInForm } from '@/components/SignInForm';
+import { StatusStreamCard } from '@/components/StatusStreamCard';
 import { sendMessage, type ExtensionStatus, type PingResult } from '@/lib/messaging';
 
 function loadAll() {
@@ -24,6 +26,15 @@ export function App() {
       cancelled = true;
     };
   }, []);
+
+  async function refreshStatus() {
+    setStatus(await sendMessage('getStatus'));
+  }
+
+  async function signOut() {
+    await sendMessage('signOut');
+    await refreshStatus();
+  }
 
   async function checkAgain() {
     setChecking(true);
@@ -75,6 +86,31 @@ export function App() {
             </button>
           </div>
         </section>
+        {status?.signedInAs ? (
+          <>
+            <section className="flex items-center justify-between rounded-lg border border-neutral-200 p-3 text-xs dark:border-neutral-800">
+              <span>
+                Signed in as{' '}
+                <strong>{status.signedInAs.displayName ?? status.signedInAs.email}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                className="text-neutral-500 underline"
+              >
+                Sign out
+              </button>
+            </section>
+            <StatusStreamCard />
+          </>
+        ) : status ? (
+          <section className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
+            <h2 className="mb-2 text-xs font-medium tracking-wide text-neutral-500 uppercase">
+              Sign in
+            </h2>
+            <SignInForm onSignedIn={() => void refreshStatus()} />
+          </section>
+        ) : null}
         <p className="text-xs text-neutral-500">
           Version {status?.version ?? '…'}. Page reading and actions are not built yet.
         </p>

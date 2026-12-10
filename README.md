@@ -1,9 +1,12 @@
 # LuckyPlans Chrome extension
 
 The LuckyPlans platform in the browser. Later it will be the platform's eyes
-(read pages) and hands (act on them). For now it is a skeleton: a side panel
-that shows which LuckyPlans server it talks to and whether that server answers,
-and a settings page to change it.
+(read pages) and hands (act on them). Today it can:
+
+- show which LuckyPlans API server it talks to and whether it answers,
+- sign in with email and password (the platform's `signInWithPassword`),
+- start a live status stream: the server pushes its status every 5 seconds,
+  with a counting index, until you press Stop.
 
 Built with [WXT](https://wxt.dev) (Manifest V3), React 19, TypeScript and
 Tailwind CSS 4.
@@ -50,6 +53,10 @@ src/
     options/            settings page
   lib/
     messaging.ts        typed message protocol between contexts
+    api.ts              GraphQL calls to the LuckyPlans API (sign-in, subscription)
+    session.ts          the signed-in session (token) in storage.local
+    status-stream.ts    WebSocket subscription to the server's status feed
+    stream-protocol.ts  messages on the side panel <-> background stream port
     settings.ts         typed storage items (server URL) and validation
     ping.ts             server reachability check
   components/           shared React components
@@ -69,6 +76,14 @@ add a `manifest.json` by hand.
   call the server themselves. They send typed messages to the background
   (`sendMessage('pingServer')`). New messages are declared in
   `src/lib/messaging.ts` first.
+- **Two-way link** is a GraphQL subscription over WebSocket (`graphql-ws`),
+  the same transport fe uses. The side panel opens a runtime Port to the
+  background and sends `start` / `stop`; the background opens the socket with
+  the session token and forwards each server update back over the port.
+  Closing the panel stops the stream. Chrome 116+ keeps the service worker
+  alive while the socket is exchanging messages.
+- **Sign-in**: the token is stored per server in `storage.local` and only
+  the background reads it. Changing the server URL means signing in again.
 - **Settings** are typed storage items (`src/lib/settings.ts`), not raw
   `chrome.storage` calls.
 

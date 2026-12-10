@@ -3,7 +3,12 @@ import { defineExtensionMessaging } from '@webext-core/messaging';
 export interface ExtensionStatus {
   version: string;
   serverUrl: string;
+  /** Who is signed in to serverUrl, or null. */
+  signedInAs: { email: string; displayName: string | null } | null;
 }
+
+export type SignInResponse =
+  { ok: true; displayName: string | null } | { ok: false; error: string };
 
 export interface PingResult {
   ok: boolean;
@@ -20,6 +25,8 @@ export interface PingResult {
 interface ProtocolMap {
   getStatus(): ExtensionStatus;
   pingServer(): PingResult;
+  signIn(data: { email: string; password: string }): SignInResponse;
+  signOut(): void;
 }
 
 export const { sendMessage, onMessage } = defineExtensionMessaging<ProtocolMap>();

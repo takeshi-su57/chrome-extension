@@ -36,7 +36,11 @@ is a lot of power, so these rules hold from the first commit.
 - Never commit tokens. Build-time values come from `WXT_*` env vars, and
   anything in the bundle is public: an extension zip can be unpacked by anyone.
 - Store per-user credentials in `storage.session` (memory only, cleared when
-  the browser closes) or `storage.local`, never `storage.sync`.
+  the browser closes) or `storage.local`, never `storage.sync`. The sign-in
+  token lives in `storage.local` (key `session`), tied to the server it came
+  from, and is never sent to another server.
+- The password is sent once to the server's `signInWithPassword` and never
+  stored.
 
 ## Reporting
 
