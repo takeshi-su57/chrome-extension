@@ -239,6 +239,13 @@ export class PageShareController {
       keepAlive: 15_000,
       retryAttempts: Number.POSITIVE_INFINITY,
       shouldRetry: () => true,
+      on: {
+        // A (re)connect may follow a server restart, which forgets the capture: send it again.
+        connected: () => {
+          this.lastSent = null;
+          this.schedule(PAGE_SHARE.debounceMs);
+        },
+      },
     });
     client.subscribe<{ browserShareCommands: BrowserShareCommand }>(
       { query: BROWSER_SHARE_COMMANDS_SUBSCRIPTION },
