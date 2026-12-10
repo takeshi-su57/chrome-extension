@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { browser } from 'wxt/browser';
 
 import { Header } from '@/components/Header';
+import { PageSharingCard } from '@/components/PageSharingCard';
 import { SignInForm } from '@/components/SignInForm';
 import { StatusStreamCard } from '@/components/StatusStreamCard';
 import { VersionCard } from '@/components/VersionCard';
@@ -102,6 +103,7 @@ export function App() {
                 Sign out
               </button>
             </section>
+            <PageSharingCard />
             <StatusStreamCard />
           </>
         ) : status ? (
@@ -113,9 +115,7 @@ export function App() {
           </section>
         ) : null}
         <VersionCard />
-        <p className="text-xs text-neutral-500">
-          Version {status?.version ?? '…'}. Page reading and actions are not built yet.
-        </p>
+        <p className="text-xs text-neutral-500">Version {status?.version ?? '…'}.</p>
       </main>
     </div>
   );

@@ -42,11 +42,22 @@ export default defineConfig({
     // alarms: the self-update check for unpacked installs (docs/releasing.md).
     // nativeMessaging: "Update now" on Windows runs the updater through the
     // native host that install.ps1 registers.
-    permissions: ['storage', 'sidePanel', 'alarms', 'nativeMessaging'],
+    // scripting: page sharing reads the shared tab's text (executeScript).
+    // It does nothing without a host permission, which page sharing asks for
+    // only when the user turns it on (see <all_urls> below and SECURITY.md).
+    permissions: ['storage', 'sidePanel', 'alarms', 'nativeMessaging', 'scripting'],
     host_permissions: ['https://v0.api.luckyplans.xyz/*'],
     // Requested at runtime only when the user points the extension at
     // another server (options page). Nothing is granted on install.
-    optional_host_permissions: ['https://*/*', 'http://localhost/*', 'http://127.0.0.1/*'],
+    // <all_urls>: requested when the user turns on "Share pages" in the side
+    // panel, so the extension can see tab titles/addresses, take a screenshot
+    // of the visible tab and read its text. Used only while the switch is on.
+    optional_host_permissions: [
+      'https://*/*',
+      'http://localhost/*',
+      'http://127.0.0.1/*',
+      '<all_urls>',
+    ],
     action: {
       default_title: 'Open LuckyPlans',
     },

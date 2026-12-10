@@ -1,0 +1,214 @@
+import type { BrowserSnapshotInput, BrowserTabInput, PublishBrowserShareInput } from './api';
+
+/**
+ * Page sharing, the pure parts (no browser APIs here, so they are unit
+ * tested). The controller in page-share-controller.ts wires them to Chrome.
+ * Contract with be/fe: docs in SECURITY.md and be modules/browser-share.
+ */
+export const PAGE_SHARE = {
+  /** How often the open tabs and the shared page are sent while sharing. */
+  intervalMs: 5_000,
+  /** Tab/window events are coalesced: captureVisibleTab allows ~2 calls a second. */
+  debounceMs: 700,
+  maxTextChars: 200_000,
+  /** The server refuses larger screenshots (decoded bytes). */
+  maxScreenshotBytes: 1_500_000,
+  /** JPEG qualities tried in turn until the screenshot fits. */
+  jpegQualities: [70, 50, 35] as const,
+} as const;
+
+/** Minimal shape of chrome.tabs.Tab that we use. */
+export interface TabLike {
+  id?: number;
+  windowId: number;
+  title?: string;
+  url?: string;
+  pendingUrl?: string;
+  active: boolean;
+  favIconUrl?: string;
+}
+
+const RESTRICTED: { test: (url: URL) => boolean; why: string }[] = [
+  {
+    test: (u) =>
+      [
+        'chrome:',
+        'chrome-extension:',
+        'chrome-search:',
+        'chrome-untrusted:',
+        'devtools:',
+        'edge:',
+        'about:',
+        'view-source:',
+        'data:',
+        'blob:',
+        'javascript:',
+      ].includes(u.protocol),
+    why: 'Chrome does not let extensions read this kind of page',
+  },
+  {
+    test: (u) =>
+      u.hostname === 'chromewebstore.google.com' ||
+      (u.hostname === 'chrome.google.com' && u.pathname.startsWith('/webstore')),
+    why: 'Chrome does not let extensions read the Chrome Web Store',
+  },
+  {
+    test: (u) => u.protocol === 'file:',
+    why: 'Local files are not shared',
+  },
+];
+
+/** Why this URL cannot be captured, or null when it can. */
+export function restrictedReason(url: string | undefined): string | null {
+  // Without the `tabs` permission Chrome hides the address of pages our host
+  // access does not cover (chrome://, other extensions): those are restricted.
+  if (!url) return 'Chrome does not let extensions read this kind of page';
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 'This tab has no readable address';
+  }
+  return RESTRICTED.find((r) => r.test(parsed))?.why ?? null;
+}
+
+/** Tabs as the server takes them: ones with an id, in window then tab order. */
+export function toTabInputs(tabs: TabLike[]): BrowserTabInput[] {
+  return tabs
+    .filter((t): t is TabLike & { id: number } => typeof t.id === 'number' && t.id >= 0)
+    .map((t) => ({
+      tabId: t.id,
+      windowId: t.windowId,
+      title: (t.title ?? '').slice(0, 500),
+      url: (t.url ?? t.pendingUrl ?? '').slice(0, 2_000),
+      active: t.active,
+      favIconUrl:
+        t.favIconUrl && /^https?:/.test(t.favIconUrl) ? t.favIconUrl.slice(0, 2_000) : null,
+    }));
+}
+
+/** The tab to share: the active tab of the focused (or last focused) normal window. */
+export function pickSharedTab<T extends TabLike>(
+  tabs: T[],
+  focusedWindowId: number | null | undefined,
+): T | null {
+  const inFocused = tabs.find((t) => t.active && t.windowId === focusedWindowId);
+  return inFocused ?? tabs.find((t) => t.active) ?? null;
+}
+
+/**
+ * LuckyPlans' own web app. Following it would share the Extension zone with
+ * itself, so a switch to it keeps the tab shared before. (The web app can
+ * still ask for it by name with share-tab.)
+ */
+export function isLuckyPlansApp(tab: TabLike): boolean {
+  let url: URL;
+  try {
+    url = new URL(tab.url || tab.pendingUrl || '');
+  } catch {
+    return false;
+  }
+  if (url.hostname === 'luckyplans.xyz' || url.hostname.endsWith('.luckyplans.xyz')) return true;
+  // A local or preview build of the web app: its title and the zone's path.
+  return /^LuckyPlan/.test(tab.title ?? '') && /^\/extension(\/|$)/.test(url.pathname);
+}
+
+/**
+ * Which tab to share: the last tab the person switched to (or the web app
+ * picked) that is not LuckyPlans itself. `follow` is the tab id to remember
+ * for next time. `visible` is false when that tab is behind another one in its
+ * window: Chrome only screenshots the visible tab, so it is not captured and
+ * the server keeps its last capture.
+ */
+export function chooseSharedTab<T extends TabLike>(
+  tabs: T[],
+  focusedWindowId: number | null | undefined,
+  follow: number | null,
+): { shared: T | null; follow: number | null; visible: boolean } {
+  const candidate = pickSharedTab(tabs, focusedWindowId);
+  let next = follow;
+  if (candidate?.id !== undefined && !isLuckyPlansApp(candidate)) next = candidate.id;
+  const shared = tabs.find((t) => t.id !== undefined && t.id === next) ?? null;
+  return { shared, follow: shared ? next : null, visible: Boolean(shared?.active) };
+}
+
+/** Page text: lines trimmed, runs of spaces and blank lines collapsed, cut at the limit. */
+export function cleanPageText(
+  raw: string,
+  max: number = PAGE_SHARE.maxTextChars,
+): { text: string; truncated: boolean } {
+  const text = raw
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t\u00a0]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return text.length > max
+    ? { text: text.slice(0, max), truncated: true }
+    : { text, truncated: false };
+}
+
+/** Bytes a base64 data URL decodes to (approximately exact: padding counted). */
+export function dataUrlBytes(dataUrl: string): number {
+  const comma = dataUrl.indexOf(',');
+  const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.floor((b64.length * 3) / 4) - padding;
+}
+
+/** A fast fingerprint (FNV-1a, 32-bit) to tell whether a capture changed. */
+export function fingerprint(...parts: string[]): string {
+  let hash = 0x811c9dc5;
+  for (const part of parts) {
+    for (let i = 0; i < part.length; i++) {
+      hash ^= part.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    hash ^= 0xff; // separator, so ("ab","c") != ("a","bc")
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+/**
+ * The publish payload. The snapshot goes only when its fingerprint differs
+ * from the one last sent (`lastSent`); returns the new fingerprint to keep.
+ */
+export function buildPublish({
+  version,
+  tabs,
+  shared,
+  problem,
+  snapshot,
+  lastSent,
+}: {
+  version: string;
+  tabs: BrowserTabInput[];
+  shared: { tabId: number } | null;
+  problem: string | null;
+  snapshot: BrowserSnapshotInput | null;
+  lastSent: string | null;
+}): { input: PublishBrowserShareInput; sent: string | null } {
+  const input: PublishBrowserShareInput = {
+    sharing: true,
+    extensionVersion: version,
+    sharedTabId: shared?.tabId ?? null,
+    problem,
+    tabs,
+  };
+  if (!snapshot) return { input, sent: lastSent };
+  const print = fingerprint(
+    String(snapshot.tabId),
+    snapshot.url,
+    snapshot.screenshot,
+    snapshot.text,
+  );
+  if (print !== lastSent) input.snapshot = snapshot;
+  return { input, sent: print };
+}
+
+/** The "stopped sharing" message: the server forgets the capture. */
+export function stopPublish(version: string): PublishBrowserShareInput {
+  return { sharing: false, extensionVersion: version, sharedTabId: null, problem: null, tabs: [] };
+}

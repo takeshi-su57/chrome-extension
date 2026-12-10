@@ -3,6 +3,8 @@ import { defineBackground } from 'wxt/utils/define-background';
 
 import { signInWithPassword } from '@/lib/api';
 import { onMessage } from '@/lib/messaging';
+import { PageShareController } from '@/lib/page-share-controller';
+import { pageSharingItem } from '@/lib/page-share-state';
 import { pingServer } from '@/lib/ping';
 import { hasNewerBuildOnDisk } from '@/lib/self-update';
 import {
@@ -50,6 +52,32 @@ export default defineBackground(() => {
     });
   });
 
+  // Page sharing (SECURITY.md): only while the side panel's switch is on.
+  // The switch lives in storage, so a restarted worker picks sharing up again.
+  const pageShare = new PageShareController();
+  void pageSharingItem.getValue().then((on) => {
+    if (on) pageShare.start();
+  });
+  pageSharingItem.watch((on) => {
+    if (on) pageShare.start();
+    else void pageShare.stop();
+  });
+  const onTabsChanged = () => {
+    pageShare.onBrowserEvent();
+  };
+  browser.tabs.onActivated.addListener(onTabsChanged);
+  browser.tabs.onRemoved.addListener(onTabsChanged);
+  browser.tabs.onUpdated.addListener((_tabId, change) => {
+    if (change.status === 'complete' || change.title !== undefined) onTabsChanged();
+  });
+  browser.windows.onFocusChanged.addListener(onTabsChanged);
+  sessionItem.watch(() => {
+    pageShare.onSessionChanged();
+  });
+  serverUrlItem.watch(() => {
+    pageShare.onSessionChanged();
+  });
+
   browser.runtime.onInstalled.addListener(({ reason }) => {
     if (reason === 'install') void browser.runtime.openOptionsPage();
   });
@@ -87,6 +115,9 @@ export default defineBackground(() => {
   });
 
   onMessage('signOut', async () => {
+    // Stop sharing while the token still works, so the server forgets the capture.
+    await pageShare.stop();
+    await pageSharingItem.setValue(false);
     await sessionItem.setValue(null);
   });
 
