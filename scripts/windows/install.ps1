@@ -2,7 +2,9 @@
 #   1. downloads the latest release to %LOCALAPPDATA%\LuckyPlans\chrome-extension
 #   2. registers a scheduled task that checks for a new release every hour
 #      and at sign-in
-#   3. tells you how to load the folder in Chrome (once)
+#   3. registers the "Update now" helper (a Chrome native messaging host,
+#      current user only) that the extension's button talks to
+#   4. tells you how to load the folder in Chrome (once)
 # Run again at any time to repair the setup. Uninstall: see docs/releasing.md.
 param(
   [string]$BaseUrl = 'https://takeshi-su57.github.io/chrome-extension/'
@@ -17,6 +19,26 @@ New-Item -ItemType Directory -Force -Path $root | Out-Null
 
 Write-Host 'Downloading the updater...'
 Invoke-WebRequest -Uri ($BaseUrl + 'update.ps1') -OutFile $updater
+
+Write-Host 'Setting up the "Update now" helper...'
+$hostDir = Join-Path $root 'native-host'
+New-Item -ItemType Directory -Force -Path $hostDir | Out-Null
+Invoke-WebRequest -Uri ($BaseUrl + 'native-host.ps1') -OutFile (Join-Path $hostDir 'native-host.ps1')
+Set-Content -Path (Join-Path $hostDir 'native-host.cmd') -Encoding Ascii -Value @(
+  '@echo off',
+  "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"%~dp0native-host.ps1`" -BaseUrl $BaseUrl %*"
+)
+$hostManifest = Join-Path $hostDir 'xyz.luckyplans.updater.json'
+@{
+  name            = 'xyz.luckyplans.updater'
+  description     = 'LuckyPlans extension updater'
+  path            = 'native-host.cmd'
+  type            = 'stdio'
+  allowed_origins = @('chrome-extension://lfmjgdoppdeaehdcgoimjnepdgdkoalp/')
+} | ConvertTo-Json | Set-Content -Path $hostManifest -Encoding Ascii
+$hostKey = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\xyz.luckyplans.updater'
+New-Item -Path $hostKey -Force | Out-Null
+Set-Item -Path $hostKey -Value $hostManifest
 
 Write-Host 'Downloading the latest release...'
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $updater -BaseUrl $BaseUrl

@@ -6,7 +6,8 @@ themselves from it:
 
 ```
 https://takeshi-su57.github.io/chrome-extension/
-  latest.json, luckyplans-<version>.zip, install.ps1, update.ps1   <- Windows (unpacked) installs
+  latest.json, luckyplans-<version>.zip,
+  install.ps1, update.ps1, native-host.ps1                         <- Windows (unpacked) installs
   updates.xml, luckyplans-<version>.crx                            <- Linux (policy) installs
 ```
 
@@ -24,8 +25,10 @@ No admin rights needed. About two minutes.
 
    It downloads the latest release to
    `%LOCALAPPDATA%\LuckyPlans\chrome-extension`, adds a scheduled task named
-   **LuckyPlans extension update** (checks every hour and at sign-in), and
-   copies the folder path to your clipboard.
+   **LuckyPlans extension update** (checks every hour and at sign-in),
+   registers the helper behind the extension's **Update now** button (a
+   Chrome native messaging host, for your Windows user only), and copies the
+   folder path to your clipboard.
 
 3. **Load it in Chrome:**
    1. Open `chrome://extensions`.
@@ -49,14 +52,24 @@ Nothing to do. After a merge to main:
 | within 1 hour     | The scheduled task downloads it into the folder (also at sign-in).                                        |
 | within 5 more min | The extension sees the new version on disk and restarts itself. An open side panel closes; open it again. |
 
-To update **right now**: in PowerShell run
-`Start-ScheduledTask 'LuckyPlans extension update'`, then wait up to 5 minutes
-(or click the reload icon on the LuckyPlans card in `chrome://extensions`).
+**Check and update from the extension:** the side panel's **Version** card
+shows the installed and the latest version ("Up to date" or "Update
+available"). **Check for updates** asks the update site again; **Update now**
+downloads the latest release at once (through the helper) and restarts the
+extension on it.
 
-Check the installed version: the side panel footer, or `chrome://extensions`.
+Without the extension: in PowerShell run
+`Start-ScheduledTask 'LuckyPlans extension update'`, then wait up to 5 minutes.
 History of updates: `%LOCALAPPDATA%\LuckyPlans\update.log`.
 
 ### Windows: troubleshooting
+
+- **"The Windows updater is not set up on this PC"** after Update now: run
+  the install line again (installs from before v0.3 have no helper).
+- **Installed before the Update now button existed (v0.2.x)?** Run the
+  install line again, then in `chrome://extensions` remove LuckyPlans and
+  **Load unpacked** the same folder once more: the extension now has a fixed
+  ID, so Chrome sees it as a new extension. Sign in again afterwards.
 
 - **"Update failed" in update.log**: no internet, or the site is mid-publish;
   the next hourly run retries. A download whose checksum does not match is
@@ -70,6 +83,7 @@ History of updates: `%LOCALAPPDATA%\LuckyPlans\update.log`.
 
   ```powershell
   Unregister-ScheduledTask 'LuckyPlans extension update' -Confirm:$false
+  Remove-Item -Recurse 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\xyz.luckyplans.updater'
   Remove-Item -Recurse "$env:LOCALAPPDATA\LuckyPlans"
   ```
 
@@ -99,13 +113,14 @@ JSON
 ```
 
 Restart Chrome. The extension appears within a minute, "Installed by your
-administrator". For Chromium the folder is `/etc/chromium/policies/managed/`.
+administrator". The side panel's **Update now** asks Chrome to check the
+update site at once. For Chromium the folder is `/etc/chromium/policies/managed/`.
 Chrome disables DevTools on policy-installed extensions; add
 `"DeveloperToolsAvailability": 1` to the policy to inspect it.
 
-Extension ID (policy installs): `lfmjgdoppdeaehdcgoimjnepdgdkoalp`. It comes
-from the signing key. Unpacked installs get a different ID from their folder
-path, which is fine.
+Extension ID: `lfmjgdoppdeaehdcgoimjnepdgdkoalp`, for every install. It comes
+from the signing key; the manifest's `key` (the public half) gives unpacked
+installs the same ID, which the Windows helper's `allowed_origins` needs.
 
 ## How a release is made
 

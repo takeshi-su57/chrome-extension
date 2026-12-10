@@ -6,8 +6,14 @@ is a lot of power, so these rules hold from the first commit.
 ## Permissions
 
 - Ask for the least. The manifest grants only `storage`, `sidePanel`,
-  `alarms` (the 5-minute self-update check for unpacked installs) and the
-  LuckyPlans server origin. Nothing else is granted on install.
+  `alarms` (the 5-minute self-update check for unpacked installs),
+  `nativeMessaging` (the Windows "Update now" helper) and the LuckyPlans
+  server origin. Nothing else is granted on install.
+- The native host (`xyz.luckyplans.updater`, registered per Windows user by
+  install.ps1) accepts one command, `update`, from one extension ID only
+  (`allowed_origins`), and runs update.ps1: the same download + checksum
+  check as the hourly task. It never takes paths, URLs or code from the
+  message.
 - Prefer runtime permissions. New host access goes in
   `optional_host_permissions` and is requested from a user click
   (`browser.permissions.request`), with a clear reason in the UI.

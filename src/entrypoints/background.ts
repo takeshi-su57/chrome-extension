@@ -5,6 +5,14 @@ import { signInWithPassword } from '@/lib/api';
 import { onMessage } from '@/lib/messaging';
 import { pingServer } from '@/lib/ping';
 import { hasNewerBuildOnDisk } from '@/lib/self-update';
+import {
+  compareVersions,
+  describeNativeError,
+  fetchLatestRelease,
+  NATIVE_UPDATER,
+  type UpdateInfo,
+  type UpdateNowResult,
+} from '@/lib/updates';
 import { sessionFor, sessionItem } from '@/lib/session';
 import { serverUrlItem } from '@/lib/settings';
 import { startStatusStream, type StatusStream } from '@/lib/status-stream';
@@ -82,6 +90,24 @@ export default defineBackground(() => {
     await sessionItem.setValue(null);
   });
 
+  onMessage('getUpdateInfo', async (): Promise<UpdateInfo> => {
+    const current = browser.runtime.getManifest().version;
+    const { installType } = await browser.management.getSelf();
+    const base = { current, installType, checkedAt: new Date().toISOString() };
+    try {
+      const { version } = await fetchLatestRelease();
+      return { ...base, latest: version, updateAvailable: compareVersions(version, current) > 0 };
+    } catch (err) {
+      return { ...base, latest: null, updateAvailable: false, error: errorText(err) };
+    }
+  });
+
+  onMessage('updateNow', async (): Promise<UpdateNowResult> => {
+    const { installType } = await browser.management.getSelf();
+    if (installType === 'development') return updateUnpacked();
+    return updateThroughChrome();
+  });
+
   // Live status stream: one WebSocket subscription per connected UI port.
   browser.runtime.onConnect.addListener((port) => {
     if (port.name !== STATUS_STREAM_PORT) return;
@@ -126,6 +152,58 @@ export default defineBackground(() => {
     });
   });
 });
+
+/** Unpacked (Windows) install: run update.ps1 through the native host, then reload. */
+async function updateUnpacked(): Promise<UpdateNowResult> {
+  let reply: { ok?: boolean; version?: string; message?: string };
+  try {
+    reply = (await browser.runtime.sendNativeMessage(NATIVE_UPDATER, { command: 'update' })) as {
+      ok?: boolean;
+      version?: string;
+      message?: string;
+    };
+  } catch (err) {
+    return { ok: false, message: describeNativeError(errorText(err)) };
+  }
+  if (!reply.ok) return { ok: false, message: reply.message ?? 'The updater failed.' };
+  const running = browser.runtime.getManifest().version;
+  if (!reply.version || compareVersions(reply.version, running) <= 0) {
+    return { ok: true, message: `Already the latest version (${running}).`, restarting: false };
+  }
+  // Answer the page first; the reload closes it.
+  setTimeout(() => {
+    browser.runtime.reload();
+  }, 500);
+  return { ok: true, message: `Updated to ${reply.version}. Restarting…`, restarting: true };
+}
+
+/** Policy (packed) install: ask Chrome to check the update site now. */
+async function updateThroughChrome(): Promise<UpdateNowResult> {
+  const result = (await browser.runtime.requestUpdateCheck()) as
+    [string, { version: string }?] | { status: string; version?: string };
+  const status = Array.isArray(result) ? result[0] : result.status;
+  const version = Array.isArray(result) ? result[1]?.version : result.version;
+  switch (status) {
+    case 'update_available':
+      // Chrome downloads it; onUpdateAvailable reloads the extension.
+      return {
+        ok: true,
+        message: `Downloading ${version ?? 'the update'}… the extension restarts by itself.`,
+        restarting: true,
+      };
+    case 'no_update':
+      return { ok: true, message: 'Already the latest version.', restarting: false };
+    default:
+      return {
+        ok: false,
+        message: 'Chrome is limiting update checks; try again in a few minutes.',
+      };
+  }
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 function signInRefusal(status: string): string {
   switch (status) {
