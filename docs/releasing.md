@@ -14,13 +14,20 @@ key, so it never changes as long as the same key signs every release.
 
 ## Release a new version
 
+**From GitHub (usual):** Actions → **Release** → **Run workflow** → pick
+`patch`, `minor` or `major` → Run. Or from a terminal:
+
 ```bash
-git switch main && git pull
-npm version patch          # or minor / major: bumps package.json, commits, tags vX.Y.Z
-git push --follow-tags
+gh workflow run release.yml -f bump=patch
 ```
 
-The tag starts `.github/workflows/release.yml`, which:
+The workflow bumps `package.json` on main (commit `chore(release): vX.Y.Z`
+by github-actions[bot]), pushes the tag, then releases.
+
+**From a terminal (also works):** `npm version patch && git push --follow-tags`.
+A pushed `vX.Y.Z` tag starts the same release.
+
+Either way, `.github/workflows/release.yml`:
 
 1. checks the tag matches `package.json`, then runs typecheck, lint, format,
    unit tests, the production build and the Chrome smoke test,
@@ -28,6 +35,10 @@ The tag starts `.github/workflows/release.yml`, which:
    checks the key still gives the expected extension ID,
 3. creates a GitHub Release with the `.crx` and the zip,
 4. publishes the update site (`updates.xml`, the `.crx`) to GitHub Pages.
+
+If a run fails after the version was bumped, fix the cause and use **Re-run
+failed jobs** on that run: running the workflow again would bump the version a
+second time.
 
 Installed copies pick the new version up at their next update check (Chrome
 checks every few hours and at start-up). Once downloaded, the extension

@@ -1,9 +1,19 @@
 name: Release
 
-# Push a version tag to release:  npm version patch && git push --follow-tags
-# Builds, tests, signs the .crx, creates a GitHub Release and publishes the
-# update site (GitHub Pages) that installed copies poll for updates.
+# Two ways to release (see docs/releasing.md):
+#   1. Actions → Release → Run workflow, pick patch / minor / major.
+#      The workflow bumps package.json on main, tags vX.Y.Z and releases.
+#   2. Push a version tag yourself: npm version patch && git push --follow-tags
+# Either way it builds, tests, signs the .crx, creates a GitHub Release and
+# publishes the update site (GitHub Pages) that installed copies poll.
 on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump
+        type: choice
+        options: [patch, minor, major]
+        default: patch
   push:
     tags: ['v*.*.*']
 
@@ -18,13 +28,53 @@ env:
   EXPECTED_EXTENSION_ID: lfmjgdoppdeaehdcgoimjnepdgdkoalp
 
 jobs:
+  # Only for "Run workflow": bump the version on main and push the tag.
+  # (A push made with GITHUB_TOKEN does not start other workflows, so this
+  # tag does not start a second release run; the build job below does it.)
+  version:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run the release from main, not $GITHUB_REF_NAME"
+          exit 1
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - id: bump
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          tag="$(npm version "$BUMP" -m 'chore(release): %s')"
+          git push origin HEAD:main "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
+    # Runs after the version job, or on its own for a pushed tag (version skipped).
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
       - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
@@ -34,8 +84,8 @@ jobs:
       - name: Tag must match package.json version
         run: |
           version="v$(node -p "require('./package.json').version")"
-          if [ "$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match package.json $version"
+          if [ "$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match package.json $version"
             exit 1
           fi
 
@@ -64,9 +114,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          gh release create "$TAG" \
             .output/release/*.crx .output/*-chrome.zip \
-            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+            --title "$TAG" --generate-notes --verify-tag
 
       - uses: actions/upload-pages-artifact@v5
         with:
@@ -74,6 +124,7 @@ jobs:
 
   deploy:
     needs: build
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
