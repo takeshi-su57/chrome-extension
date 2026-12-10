@@ -7,14 +7,14 @@ name: Release
 # Order matters: build, test and sign first; only then commit the version
 # bump, tag and publish. A failed run leaves main, tags and the update site
 # untouched, so re-running it is always safe.
+#
+# Every push to main starts a run, docs-only ones too: a run that loses the
+# race to push its release commit (main moved while it built) relies on the
+# run of the newer push to release. The run itself skips when nothing outside
+# docs changed since the last release (see "Pick the version bump").
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.github/dependabot.yml'
-      - '.vscode/**'
   workflow_dispatch:
     inputs:
       bump:
@@ -67,6 +67,18 @@ jobs:
             echo "Nothing new since ${last:-the start}; no release."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          # A merge: release only when something besides docs changed.
+          # (Run workflow by hand to release anyway.)
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$last" ]; then
+            changed="$(git diff --name-only "$last" HEAD -- . \
+              ':(exclude,glob)**/*.md' ':(exclude,glob)docs/**' \
+              ':(exclude).github/dependabot.yml' ':(exclude,glob).vscode/**')"
+            if [ -z "$changed" ]; then
+              echo "Only docs changed since $last; no release."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
           bump="$INPUT_BUMP"
           if [ "$bump" = auto ]; then
