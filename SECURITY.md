@@ -50,10 +50,16 @@ is a lot of power, so these rules hold from the first commit.
 - Only while the switch is on, every 5 seconds and when tabs or windows
   change, the background sends to the signed-in LuckyPlans server: the open
   tabs of normal windows (title, address, favicon address), and for the
-  shared tab (the active tab of the last focused window) a JPEG screenshot of
-  its visible part and its text (`document.body.innerText`, at most 200,000
+  shared tab a JPEG screenshot of its visible part and its text (`document.body.innerText`, at most 200,000
   characters). The screenshot and text are sent only when they changed.
   Nothing is captured or sent while the switch is off.
+- The shared tab is the last tab the user switched to, or picked in the web
+  app, that is not LuckyPlans itself (`luckyplans.xyz`, or a local build's
+  Extension zone): going back to the LuckyPlans tab keeps the page shared
+  instead of sharing the zone. Chrome screenshots only the visible tab of a
+  window, so a shared tab behind another tab is not captured; the server
+  keeps its last capture. Keep LuckyPlans in its own window to see live
+  updates.
 - Pages Chrome does not let extensions read (`chrome://`, other extensions,
   the Chrome Web Store, `view-source:`, `data:`) and local `file://` pages are
   never captured; only a short reason is sent.

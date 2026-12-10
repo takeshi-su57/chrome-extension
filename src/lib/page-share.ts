@@ -96,6 +96,42 @@ export function pickSharedTab<T extends TabLike>(
   return inFocused ?? tabs.find((t) => t.active) ?? null;
 }
 
+/**
+ * LuckyPlans' own web app. Following it would share the Extension zone with
+ * itself, so a switch to it keeps the tab shared before. (The web app can
+ * still ask for it by name with share-tab.)
+ */
+export function isLuckyPlansApp(tab: TabLike): boolean {
+  let url: URL;
+  try {
+    url = new URL(tab.url || tab.pendingUrl || '');
+  } catch {
+    return false;
+  }
+  if (url.hostname === 'luckyplans.xyz' || url.hostname.endsWith('.luckyplans.xyz')) return true;
+  // A local or preview build of the web app: its title and the zone's path.
+  return /^LuckyPlan/.test(tab.title ?? '') && /^\/extension(\/|$)/.test(url.pathname);
+}
+
+/**
+ * Which tab to share: the last tab the person switched to (or the web app
+ * picked) that is not LuckyPlans itself. `follow` is the tab id to remember
+ * for next time. `visible` is false when that tab is behind another one in its
+ * window: Chrome only screenshots the visible tab, so it is not captured and
+ * the server keeps its last capture.
+ */
+export function chooseSharedTab<T extends TabLike>(
+  tabs: T[],
+  focusedWindowId: number | null | undefined,
+  follow: number | null,
+): { shared: T | null; follow: number | null; visible: boolean } {
+  const candidate = pickSharedTab(tabs, focusedWindowId);
+  let next = follow;
+  if (candidate?.id !== undefined && !isLuckyPlansApp(candidate)) next = candidate.id;
+  const shared = tabs.find((t) => t.id !== undefined && t.id === next) ?? null;
+  return { shared, follow: shared ? next : null, visible: Boolean(shared?.active) };
+}
+
 /** Page text: lines trimmed, runs of spaces and blank lines collapsed, cut at the limit. */
 export function cleanPageText(
   raw: string,

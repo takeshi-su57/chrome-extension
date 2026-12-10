@@ -3,9 +3,11 @@ import { describe, expect, it } from 'vitest';
 import type { BrowserSnapshotInput } from './api';
 import {
   buildPublish,
+  chooseSharedTab,
   cleanPageText,
   dataUrlBytes,
   fingerprint,
+  isLuckyPlansApp,
   pickSharedTab,
   restrictedReason,
   stopPublish,
@@ -165,5 +167,63 @@ describe('buildPublish', () => {
       problem: null,
       tabs: [],
     });
+  });
+});
+
+describe('isLuckyPlansApp', () => {
+  it('knows the web app on luckyplans.xyz and the zone of a local build', () => {
+    expect(isLuckyPlansApp(tab({ url: 'https://app.luckyplans.xyz/extension' }))).toBe(true);
+    expect(isLuckyPlansApp(tab({ url: 'https://luckyplans.xyz/' }))).toBe(true);
+    expect(
+      isLuckyPlansApp(tab({ url: 'http://localhost:3105/extension', title: 'LuckyPlan' })),
+    ).toBe(true);
+    expect(
+      isLuckyPlansApp(tab({ url: 'http://localhost:3105/extension', title: 'Other app' })),
+    ).toBe(false);
+    expect(isLuckyPlansApp(tab({ url: 'https://notluckyplans.xyz/' }))).toBe(false);
+    expect(isLuckyPlansApp(tab({ url: '' }))).toBe(false);
+  });
+});
+
+describe('chooseSharedTab', () => {
+  const app = tab({
+    id: 9,
+    windowId: 10,
+    url: 'https://app.luckyplans.xyz/extension',
+    active: true,
+  });
+  const page = tab({ id: 1, windowId: 10, url: 'https://example.com/', active: false });
+  const other = tab({ id: 2, windowId: 20, url: 'https://other.example/', active: true });
+
+  it('follows the tab the person switches to', () => {
+    const { shared, follow, visible } = chooseSharedTab(
+      [{ ...page, active: true }, other],
+      10,
+      null,
+    );
+    expect([shared?.id, follow, visible]).toEqual([1, 1, true]);
+  });
+
+  it('keeps sharing the previous tab when the person goes to LuckyPlans, without capturing a hidden tab', () => {
+    const { shared, follow, visible } = chooseSharedTab([app, page, other], 10, 1);
+    expect([shared?.id, follow, visible]).toEqual([1, 1, false]);
+  });
+
+  it('a tab kept in another window stays visible, so it is still captured', () => {
+    const { shared, visible } = chooseSharedTab([app, page, other], 10, 2);
+    expect([shared?.id, visible]).toEqual([2, true]);
+  });
+
+  it('shares nothing when only LuckyPlans was ever focused, and forgets a closed tab', () => {
+    expect(chooseSharedTab([app], 10, null)).toEqual({
+      shared: null,
+      follow: null,
+      visible: false,
+    });
+    expect(chooseSharedTab([app], 10, 1)).toEqual({ shared: null, follow: null, visible: false });
+  });
+
+  it('shares LuckyPlans itself when the web app asked for it by name', () => {
+    expect(chooseSharedTab([app], 10, 9).shared?.id).toBe(9);
   });
 });

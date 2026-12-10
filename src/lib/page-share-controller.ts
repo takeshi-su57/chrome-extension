@@ -10,10 +10,10 @@ import {
 } from './api';
 import {
   buildPublish,
+  chooseSharedTab,
   cleanPageText,
   dataUrlBytes,
   PAGE_SHARE,
-  pickSharedTab,
   restrictedReason,
   stopPublish,
   toTabInputs,
@@ -53,6 +53,8 @@ export class PageShareController {
   private busy = false;
   private again = false;
   private lastSent: string | null = null;
+  /** The tab being shared: the last one switched to (or picked by the web app) that is not LuckyPlans. */
+  private followTabId: number | null = null;
   private commands: { client: Client; key: string } | null = null;
   private readonly version = browser.runtime.getManifest().version;
 
@@ -60,6 +62,7 @@ export class PageShareController {
     if (this.running) return;
     this.running = true;
     this.lastSent = null; // the first publish always carries the capture
+    this.followTabId = null;
     void this.setStatus({ on: true, error: null });
     this.schedule(0);
     this.timer = setInterval(() => {
@@ -148,16 +151,19 @@ export class PageShareController {
       .getLastFocused({ windowTypes: ['normal'] })
       .catch(() => null);
     const tabs = await browser.tabs.query({ windowType: 'normal' });
-    const shared = pickSharedTab(tabs, focused?.id);
+    const choice = chooseSharedTab(tabs, focused?.id, this.followTabId);
+    this.followTabId = choice.follow;
+    const shared = choice.shared;
 
     const sharedId = shared?.id;
     let problem = !allSites
       ? 'Allow access to all sites to share pages (turn the switch off and on)'
       : sharedId === undefined
-        ? 'No tab to share'
+        ? 'Switch to the tab you want to share, or pick one in the LuckyPlans Extension zone'
         : restrictedReason(shared?.url || shared?.pendingUrl);
     let snapshot: BrowserSnapshotInput | null = null;
-    if (!problem && shared && sharedId !== undefined) {
+    // A shared tab behind another tab cannot be screenshotted: the server keeps its last capture.
+    if (!problem && shared && sharedId !== undefined && choice.visible) {
       try {
         snapshot = await this.capture({ ...shared, id: sharedId });
       } catch (err) {
@@ -263,6 +269,8 @@ export class PageShareController {
       return;
     }
     if (command.type === 'share-tab' && typeof command.tabId === 'number') {
+      // Shared from now on, even when the person goes back to the LuckyPlans tab.
+      this.followTabId = command.tabId;
       try {
         const tab = await browser.tabs.update(command.tabId, { active: true });
         if (tab?.windowId !== undefined)
