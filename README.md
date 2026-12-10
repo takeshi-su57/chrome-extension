@@ -11,6 +11,42 @@ The LuckyPlans platform in the browser. Later it will be the platform's eyes
 Built with [WXT](https://wxt.dev) (Manifest V3), React 19, TypeScript and
 Tailwind CSS 4.
 
+## Install on Windows
+
+No admin rights needed. Open **PowerShell** (press <kbd>Win</kbd>, type
+`PowerShell`, Enter; a normal window, not "Run as administrator"), paste this
+line and press Enter:
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod https://takeshi-su57.github.io/chrome-extension/install.ps1)))
+```
+
+It downloads the latest release to `%LOCALAPPDATA%\LuckyPlans\chrome-extension`,
+sets up hourly automatic updates and the **Update now** helper, and copies the
+folder path to your clipboard. Then in Chrome:
+
+1. Open `chrome://extensions` and turn on **Developer mode** (top right).
+   Leave it on, or Chrome turns the extension off at its first update.
+2. Click **Load unpacked**, paste the path from the clipboard, and click
+   **Select Folder**.
+3. Pin **LuckyPlans** from the puzzle icon, open it and sign in.
+
+Updates then install themselves. Useful PowerShell lines:
+
+```powershell
+# Update right now (instead of waiting up to an hour)
+Start-ScheduledTask 'LuckyPlans extension update'
+
+# Repair the setup: run the install line above again
+
+# Uninstall (after removing the extension in chrome://extensions)
+Unregister-ScheduledTask 'LuckyPlans extension update' -Confirm:$false
+Remove-Item -Recurse 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\xyz.luckyplans.updater'
+Remove-Item -Recurse "$env:LOCALAPPDATA\LuckyPlans"
+```
+
+Troubleshooting and the full guide: [docs/releasing.md](docs/releasing.md).
+
 ## Getting started
 
 Needs Node 24 or later (`.nvmrc` pins 26).
@@ -107,9 +143,9 @@ When page reading or actions come, add them in this order:
 
 Releases are automatic and self-hosted (no Chrome Web Store): every merge to
 main bumps the version, builds, tests, signs and publishes the update site,
-and installed copies update themselves. **Install on Windows** (one PowerShell
-line, then Load unpacked), Linux policy setup, the signing key and the details
-are in [docs/releasing.md](docs/releasing.md).
+and installed copies update themselves. Windows install: [above](#install-on-windows).
+Linux policy setup, the signing key and the details are in
+[docs/releasing.md](docs/releasing.md).
 
 CI (`.github/workflows/ci.yml`) runs on every push and PR: typecheck, lint,
 format check, unit tests, production zip, and a smoke test that loads the
