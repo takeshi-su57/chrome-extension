@@ -29,7 +29,8 @@ export default defineConfig({
     minimum_chrome_version: '116',
     // Keep this list as short as possible. Every permission is shown to the
     // user on install and reviewed by the Chrome Web Store. See SECURITY.md.
-    permissions: ['storage', 'sidePanel'],
+    // alarms: the self-update check for unpacked installs (docs/releasing.md).
+    permissions: ['storage', 'sidePanel', 'alarms'],
     host_permissions: ['https://v0.api.luckyplans.xyz/*'],
     // Requested at runtime only when the user points the extension at
     // another server (options page). Nothing is granted on install.

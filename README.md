@@ -107,8 +107,9 @@ When page reading or actions come, add them in this order:
 
 Releases are automatic and self-hosted (no Chrome Web Store): every merge to
 main bumps the version, builds, tests, signs and publishes the update site,
-and installed copies update themselves. Machine setup, the signing key and the
-details are in [docs/releasing.md](docs/releasing.md).
+and installed copies update themselves. **Install on Windows** (one PowerShell
+line, then Load unpacked), Linux policy setup, the signing key and the details
+are in [docs/releasing.md](docs/releasing.md).
 
 CI (`.github/workflows/ci.yml`) runs on every push and PR: typecheck, lint,
 format check, unit tests, production zip, and a smoke test that loads the

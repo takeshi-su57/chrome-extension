@@ -1,13 +1,22 @@
 #!/usr/bin/env node
-// Packs .output/chrome-mv3 into a signed CRX3 and writes the update manifest
-// Chrome polls (updates.xml). Output: .output/release/ (the Pages site).
+// Builds the update site in .output/release/ (published to GitHub Pages):
+// a signed CRX3 + updates.xml for policy installs, and the zip + latest.json +
+// Windows scripts for unpacked installs. Run after `npm run zip`.
 //
 //   CRX_PRIVATE_KEY_PATH=/path/key.pem RELEASE_BASE_URL=https://.../ node scripts/pack-release.mjs
 //
 // The key decides the extension ID. Losing it means installed copies can
 // never be updated again, so it lives outside the repo (GitHub secret + backup).
 import { createHash, createPublicKey } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import crx3 from 'crx3';
@@ -56,11 +65,38 @@ writeFileSync(
 </gupdate>
 `,
 );
+// Unpacked installs (Windows, docs/releasing.md): the store zip, a pointer
+// with its checksum, and the install/update scripts.
+const storeZip = join(
+  root,
+  '.output',
+  `${JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).name}-${version}-chrome.zip`,
+);
+if (!existsSync(storeZip)) fail(`Run \`npm run zip\` first (missing ${storeZip}).`);
+const zipName = `luckyplans-${version}.zip`;
+copyFileSync(storeZip, join(outDir, zipName));
+writeFileSync(
+  join(outDir, 'latest.json'),
+  `${JSON.stringify(
+    {
+      version,
+      zip: zipName,
+      sha256: createHash('sha256').update(readFileSync(storeZip)).digest('hex'),
+      crx: crxName,
+    },
+    null,
+    2,
+  )}\n`,
+);
+const windowsDir = join(root, 'scripts/windows');
+for (const file of readdirSync(windowsDir))
+  copyFileSync(join(windowsDir, file), join(outDir, file));
+
 writeFileSync(
   join(outDir, 'index.html'),
   `<!doctype html><meta charset="utf-8"><title>LuckyPlans extension</title>
 <p>LuckyPlans Chrome extension ${version} (ID <code>${id}</code>).
-<a href="${crxName}">${crxName}</a> · <a href="updates.xml">updates.xml</a></p>
+<a href="${crxName}">${crxName}</a> · <a href="${zipName}">${zipName}</a> · <a href="updates.xml">updates.xml</a> · <a href="latest.json">latest.json</a> · <a href="install.ps1">install.ps1</a></p>
 `,
 );
 
