@@ -58,6 +58,16 @@ try {
         catch { Write-Log "Could not refresh $($pair[0]): $($_.Exception.Message)" }
       }
     }
+    # Launchers from v0.3/v0.4 passed Chrome's arguments on to the helper, which
+    # broke "Update now" (they were bound as the install folder). Drop them.
+    $launcher = Join-Path (Join-Path $Root 'native-host') 'native-host.cmd'
+    if ((Test-Path $launcher) -and ((Get-Content $launcher -Raw) -match '%\*')) {
+      try {
+        Set-Content -Path $launcher -Encoding Ascii -Value ((Get-Content $launcher) -replace '\s*%\*', '')
+        Write-Log 'Fixed the Update now launcher.'
+      }
+      catch { Write-Log "Could not fix the Update now launcher: $($_.Exception.Message)" }
+    }
   }
   finally {
     Remove-Item -Recurse -Force -Path $work -ErrorAction SilentlyContinue
