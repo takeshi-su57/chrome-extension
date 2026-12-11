@@ -36,6 +36,10 @@ interface ProtocolMap {
   stopRecording(): ActionResponse;
   /** A note the person writes about what they are doing, kept with the recording. */
   addRecordingNote(data: { text: string }): ActionResponse;
+  /** Stop the replay running on the shared page. */
+  stopReplay(): ActionResponse;
+  /** The person did their part of a replay step (typed a secret, picked a file): go on. */
+  continueReplay(): ActionResponse;
   getUpdateInfo(): UpdateInfo;
   updateNow(): UpdateNowResult;
 }

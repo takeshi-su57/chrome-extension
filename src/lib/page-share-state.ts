@@ -1,5 +1,7 @@
 import { storage } from 'wxt/utils/storage';
 
+import type { PageReplayState } from './page-replay';
+
 /** The side panel's "Share pages" switch. Kept across restarts (this device only). */
 export const pageSharingItem = storage.defineItem<boolean>('local:pageSharing', {
   fallback: false,
@@ -80,5 +82,14 @@ export const pageRecordingItem = storage.defineItem<PageRecordingState | null>(
   'session:pageRecording',
   { fallback: null },
 );
+
+/**
+ * The replay in progress, or the last one, as the side panel shows it.
+ * Memory only: a replay does not survive a worker restart (it is then
+ * marked stopped) and never resumes by itself.
+ */
+export const pageReplayItem = storage.defineItem<PageReplayState | null>('session:pageReplay', {
+  fallback: null,
+});
 
 export const ALL_SITES = { origins: ['<all_urls>'] };

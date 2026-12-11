@@ -16,6 +16,13 @@
  *    that can find it again on a later visit. Only real input counts
  *    (trusted events): what `act` does and what the page scripts is not
  *    recorded. Text typed into a secret field is never reported.
+ *  - `replay`: runs ONE step of a replay of the person's own recording: it
+ *    finds the step's element again by its recorded description (what it is
+ *    and reads, never a selector) and clicks, types, selects or presses as
+ *    `act` would, under the same guards; or, for a step that is the
+ *    person's (a secret to type, a file to pick), points at the element and
+ *    says whether they have done it. An element that is not there, or not
+ *    the only one it could be, is not acted on.
  *
  * What an action may name: a ref this agent issued, a point of the viewport,
  * or text the page shows. Never a selector, HTML or code: the server and the
@@ -35,7 +42,9 @@
  * panel's "Allow page control" switch); this file is told with `control`.
  */
 
-export const PAGE_AGENT_VERSION = 3;
+import { sameShape } from './page-replay';
+
+export const PAGE_AGENT_VERSION = 4;
 
 export const PAGE_LIMITS = {
   maxElements: 400,
@@ -179,12 +188,37 @@ export interface PageAgentOptions {
   recordUntrusted?: boolean;
 }
 
+/** One step of a replay, as the background asks for it (page-replay.ts). */
+export interface ReplayStepRequest {
+  /** click, type, select, press, or manual (the person does it; the agent watches). */
+  kind: string;
+  /** The background's switch: without it, nothing is replayed. */
+  control: boolean;
+  target: Partial<RecordedTarget> | null;
+  /** type: the text. select: the option. press: the key. */
+  value?: string | null;
+  /** click: what a checkbox or radio button is to be afterwards. */
+  expectChecked?: boolean | null;
+  /** manual: what the person is asked to do. */
+  summary?: string | null;
+  /** Only find the element and say whether it can be acted on now. */
+  probe?: boolean;
+}
+
+export interface ReplayStepResult {
+  /** waiting: not possible yet (the element is not there, is covered, or the person has not done their part). */
+  state: 'done' | 'waiting' | 'failed';
+  message: string | null;
+  ref: string | null;
+}
+
 export interface PageAgent {
   version: number;
   extract(maxElements?: number, maxChars?: number): PageExtract;
   act(request: PageActionRequest): PageActionResult;
   /** Turns the recorder on or off; returns whether it is on. */
   record(on: boolean): boolean;
+  replay(request: ReplayStepRequest): ReplayStepResult;
 }
 
 const LISTED =
@@ -563,11 +597,11 @@ export function createPageAgent(
   };
 
   /** Tells the person at the browser what was just done on their page. */
-  const notice = (text: string) => {
+  const notice = (text: string, tag = '') => {
     document.querySelector(`[${NOTICE}]`)?.remove();
     if (noticeTimer) clearTimeout(noticeTimer);
     const host = document.createElement('div');
-    host.setAttribute(NOTICE, '');
+    host.setAttribute(NOTICE, tag);
     const styles: [string, string][] = [
       ['all', 'initial'],
       ['position', 'fixed'],
@@ -1098,7 +1132,193 @@ export function createPageAgent(
     return recording;
   }
 
-  return { version: PAGE_AGENT_VERSION, extract, act, record };
+  // ── Replaying a recorded step ─────────────────────────────────────────────
+
+  const KIND_WORDS: Record<string, string> = {
+    input: 'field',
+    textarea: 'field',
+    select: 'list',
+    other: 'element',
+  };
+
+  /**
+   * The element a recorded description means on this page, or why there is
+   * none: it has the same kind and reads the same, and among several such it
+   * is the one with the same name, address, form and heading, or the one at
+   * the same position when there are as many as there were.
+   */
+  const locate = (target: Partial<RecordedTarget>): Element | string => {
+    const kind = target.kind ?? 'other';
+    if (kind === 'other') {
+      const query = clean(target.text ?? target.label, PAGE_LIMITS.maxTargetTextChars);
+      if (!query) return 'The recording does not say what this element reads';
+      const found = byText(query);
+      if (found instanceof Element) return found;
+      return /^Nothing/.test(found.message ?? '')
+        ? `Nothing on the page reads “${query}”`
+        : `Several places on the page read “${query}”: the replay cannot tell which one was meant`;
+    }
+    const all: { el: Element; kind: string }[] = [];
+    listed(document, all, 5_000);
+    const ofKind = all.filter((f) => f.kind === kind).map((f) => f.el);
+    const nameOf = (el: Element) => clean(el.getAttribute('name')) ?? clean(el.id);
+    const reads = target.label ?? target.placeholder ?? target.name ?? null;
+    if (!reads) return 'The recording does not say what names this element';
+    const named = `${KIND_WORDS[kind] ?? kind} “${reads}”`;
+    let same: Element[];
+    if (target.label) {
+      same = ofKind.filter((el) => labelOf(el, kind) === target.label);
+      // A label that changes between visits (a count in it): the element's own name still tells.
+      if (!same.length && target.name) same = ofKind.filter((el) => nameOf(el) === target.name);
+    } else if (target.placeholder) {
+      same = ofKind.filter(
+        (el) => !labelOf(el, kind) && clean(el.getAttribute('placeholder')) === target.placeholder,
+      );
+    } else {
+      same = ofKind.filter((el) => !labelOf(el, kind) && nameOf(el) === target.name);
+    }
+    if (!same.length) return `No ${named} on the page`;
+    if (same.length === 1 && same[0]) return same[0];
+
+    let left = same;
+    /** Keeps the ones that also match this, unless none does (that part of the page changed). */
+    const narrow = (keep: (el: Element) => boolean) => {
+      const kept = left.filter(keep);
+      if (kept.length) left = kept;
+    };
+    if (target.name) narrow((el) => nameOf(el) === target.name);
+    if (target.type) narrow((el) => (el as HTMLInputElement).type === target.type);
+    if (target.href) {
+      const href = target.href;
+      narrow((el) => (el as HTMLAnchorElement).href === href);
+      narrow((el) => sameShape(href, (el as HTMLAnchorElement).href));
+    }
+    if (target.formLabel) {
+      narrow((el) => {
+        const form = (el as HTMLInputElement).form ?? el.closest('form');
+        return Boolean(form) && labelOf(form as Element, 'form') === target.formLabel;
+      });
+    }
+    if (target.context) narrow((el) => contextOf(el) === target.context);
+    if (left.length === 1 && left[0]) return left[0];
+    const recorded = typeof target.ordinal === 'number' ? same[target.ordinal] : undefined;
+    if (target.matches === same.length && recorded && left.includes(recorded)) return recorded;
+    narrow(isVisible);
+    if (left.length === 1 && left[0]) return left[0];
+    return `${String(left.length)} elements on the page are a ${named}: the replay cannot tell which one was meant`;
+  };
+
+  /** Whether a checkbox, radio button or switch is on; null when the element is none of those. */
+  const checkedOf = (el: Element): boolean | null => {
+    if (el instanceof HTMLInputElement && ['checkbox', 'radio'].includes(el.type)) {
+      return el.checked;
+    }
+    const aria = el.getAttribute('aria-checked');
+    return aria === 'true' ? true : aria === 'false' ? false : null;
+  };
+
+  /** Whether the person has done their part of a manual step, as far as the page shows. */
+  const filledIn = (el: Element): boolean => {
+    if (el instanceof HTMLInputElement && el.type === 'file') return Boolean(el.files?.length);
+    // Still typing while the cursor is in it.
+    if (document.activeElement === el || el.contains(document.activeElement)) return false;
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      return el.value.length > 0;
+    }
+    if (el.matches(EDITABLE)) return Boolean(textOf(el));
+    return false;
+  };
+
+  function replay(request: ReplayStepRequest): ReplayStepResult {
+    acting = true;
+    try {
+      return replayStep(request);
+    } finally {
+      acting = false;
+    }
+  }
+
+  function replayStep(request: ReplayStepRequest): ReplayStepResult {
+    const answer = (
+      state: ReplayStepResult['state'],
+      text: string | null,
+      el?: Element,
+    ): ReplayStepResult => ({ state, message: text, ref: el ? refOf(el) : null });
+    const kind = request.kind;
+    if (!request.control) {
+      return answer(
+        'failed',
+        'Page control is off: the person at this browser turns it on in the extension',
+      );
+    }
+    if (!['click', 'type', 'select', 'press', 'manual'].includes(kind)) {
+      return answer('failed', `Unknown step “${kind}”`);
+    }
+    if (!request.target) return answer('failed', 'The step does not say which element it is about');
+    const found = locate(request.target);
+    if (!(found instanceof Element)) return answer('waiting', found);
+    const el = found;
+    pin(el);
+
+    if (kind === 'manual') {
+      if (!isVisible(el)) return answer('waiting', `${describe(el)} is hidden on the page`, el);
+      if (filledIn(el)) return answer('done', `You filled in ${describe(el)}`, el);
+      if (highlighted?.element.deref() !== el) {
+        mark(el);
+        scrollTo(el);
+      }
+      // Shown again when it went away, or when another notice took its place.
+      if (!document.querySelector(`[${NOTICE}="waiting"]`)) {
+        notice(
+          `Replay is waiting for you: ${clean(request.summary, 120) ?? `fill in ${describe(el)}`}. Then click outside the field, or press Continue in the extension.`,
+          'waiting',
+        );
+      }
+      return answer('waiting', `Waiting for you at ${describe(el)}`, el);
+    }
+
+    const value = request.value ?? '';
+    // What may never be typed is refused first, and for good: waiting would not change it.
+    const secret = kind === 'type' ? untypeable(el) : null;
+    if (secret) return answer('failed', secret, el);
+    const refusal = blocked(el, { action: kind, control: true });
+    if (refusal) return answer('waiting', refusal, el);
+    if (request.probe) return answer('done', null, el);
+
+    const expected = kind === 'click' ? (request.expectChecked ?? null) : null;
+    let result: PageActionResult;
+    if (expected !== null && checkedOf(el) === expected) {
+      // Clicking would undo it.
+      result = {
+        ok: true,
+        message: `${describe(el)} is already ${expected ? 'on' : 'off'}`,
+        ref: refOf(el),
+      };
+    } else if (kind === 'click') {
+      result = click(el);
+      // A real checkbox answers at once; a scripted one may take a moment, so it is not judged here.
+      if (expected !== null && el instanceof HTMLInputElement && el.checked !== expected) {
+        return answer(
+          'failed',
+          `${describe(el)} is ${el.checked ? 'on' : 'off'} after the click, not ${expected ? 'on' : 'off'} as in the recording`,
+          el,
+        );
+      }
+    } else {
+      result =
+        kind === 'type'
+          ? type(el, value)
+          : kind === 'select'
+            ? select(el, value)
+            : press(el, value);
+    }
+    if (!result.ok) return answer('failed', result.message, el);
+    if (el.isConnected) mark(el);
+    notice(`Replay: ${result.message ?? 'done'}`);
+    return answer('done', result.message, el);
+  }
+
+  return { version: PAGE_AGENT_VERSION, extract, act, record, replay };
 }
 
 /** Puts the agent on the page's isolated-world global, once per document and version. */
@@ -1117,7 +1337,7 @@ export function installPageAgent(sink: RecordSink | null = null): PageAgent {
  * source): must be self-contained. Calls the agent the unlisted script put there.
  */
 export function callPageAgent(
-  method: 'extract' | 'act' | 'record',
+  method: 'extract' | 'act' | 'record' | 'replay',
   argument: unknown,
   recording?: boolean | null,
 ): unknown {
@@ -1128,5 +1348,6 @@ export function callPageAgent(
   if (typeof recording === 'boolean') agent.record?.(recording);
   if (method === 'record') return recording ?? null;
   if (method === 'extract') return agent.extract?.(undefined);
+  if (method === 'replay') return agent.replay?.(argument);
   return agent.act?.(argument);
 }

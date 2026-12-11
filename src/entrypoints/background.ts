@@ -5,7 +5,12 @@ import { signInWithPassword } from '@/lib/api';
 import { onMessage, type ActionResponse } from '@/lib/messaging';
 import { PageShareController } from '@/lib/page-share-controller';
 import { isRecordedMessage } from '@/lib/page-recording';
-import { pageControlItem, pageRecordingItem, pageSharingItem } from '@/lib/page-share-state';
+import {
+  pageControlItem,
+  pageRecordingItem,
+  pageReplayItem,
+  pageSharingItem,
+} from '@/lib/page-share-state';
 import { pingServer } from '@/lib/ping';
 import { hasNewerBuildOnDisk } from '@/lib/self-update';
 import {
@@ -56,6 +61,7 @@ export default defineBackground(() => {
   // Page sharing (SECURITY.md): only while the side panel's switch is on.
   // The switch lives in storage, so a restarted worker picks sharing up again.
   const pageShare = new PageShareController();
+  void closeLostReplay();
   void pageSharingItem.getValue().then((on) => {
     if (on) pageShare.start();
     // A recording exists only inside sharing.
@@ -142,6 +148,10 @@ export default defineBackground(() => {
   onMessage('startRecording', ({ data }) => answered(pageShare.startRecording(data.title)));
   onMessage('stopRecording', () => answered(pageShare.stopRecording()));
   onMessage('addRecordingNote', ({ data }) => answered(pageShare.addRecordingNote(data.text)));
+  onMessage('stopReplay', () => answered(need(pageShare.stopReplay(), 'No replay is running')));
+  onMessage('continueReplay', () =>
+    answered(need(pageShare.continueReplay(), 'No replay is running')),
+  );
 
   onMessage('getUpdateInfo', async (): Promise<UpdateInfo> => {
     const current = browser.runtime.getManifest().version;
@@ -255,6 +265,23 @@ async function updateThroughChrome(): Promise<UpdateNowResult> {
 }
 
 /** The outcome of something the side panel asked for, with a message fit to show. */
+/** A replay does not outlive the worker that ran it: what storage still calls running has stopped. */
+async function closeLostReplay() {
+  const replay = await pageReplayItem.getValue();
+  if (replay?.status === 'running')
+    await pageReplayItem.setValue({
+      ...replay,
+      status: 'stopped',
+      message: 'The extension restarted during the replay',
+      waitingForYou: false,
+      endedAt: new Date().toISOString(),
+    });
+}
+
+function need(ok: boolean, error: string): Promise<void> {
+  return ok ? Promise.resolve() : Promise.reject(new Error(error));
+}
+
 async function answered(work: Promise<unknown>): Promise<ActionResponse> {
   try {
     await work;

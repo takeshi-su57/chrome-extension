@@ -151,8 +151,10 @@ so every layer has its own check.
   and is listed in the side panel ("Done on your page", last 20, memory only).
   Typed text is never written to the notice, the log or the answer to the
   server: only its length.
-- Nothing navigates, opens, downloads or uploads by command. A click can
-  follow a link, as a person's would.
+- Nothing navigates, opens, downloads or uploads by command, with one
+  exception: a replay of the person's own recording opens the addresses that
+  recording opened (next section but one). A click can follow a link, as a
+  person's would.
 
 ### Recording (what the person themselves does)
 
@@ -193,6 +195,61 @@ is a separate choice with its own rules.
 - A page that finishes loading slowly is recorded from the moment the tab
   reports its new address or title, not from the first pixel: a click in the
   first instant of a new page can be missed.
+
+### Replay (repeating one of the person's own recordings)
+
+A replay runs a whole recording on the shared tab without a person
+confirming each step, so it is narrower than page control in who and what.
+
+- **Whose, and where.** Only a recording the signed-in person made
+  themselves, started by them in the web app, run in their own browser. The
+  server refuses anyone else (be `docs/browser-replay.md`); an admin cannot
+  replay a recording in another person's browser.
+- **Consent.** The same "Allow page control" switch as page control, and
+  sharing on. A replay is refused while the switch is off, and stops before
+  its next step when the switch or sharing goes off, when another tab becomes
+  the shared one, when the person presses **Stop replay** in the side panel,
+  or when the server says it was stopped in the web app. It is not run while
+  the person is recording. One runs at a time. It does not survive a restart
+  of the extension and never resumes.
+- **What a plan is.** Data from the server, checked here before anything
+  runs (`cleanPlan` in `page-replay.ts`): steps of a known kind (open,
+  click, type, select, press, manual), each with a description of its
+  element (kind, label, name, form, heading, position among elements that
+  read the same) and a value. Never a selector, HTML or code. A plan with an
+  unknown kind, or one that opens anything but an `http(s)` address, is not
+  run at all.
+- **Navigation.** A replay is the only thing that sends the shared tab to an
+  address by command: the addresses the recording itself opened, in the
+  shared tab only. No new tab, no download, no upload.
+- **Every guard of page control holds**: nothing is typed into secret
+  fields, nothing that looks like a key or a recovery phrase is typed,
+  hidden, disabled and covered elements are not acted on, file inputs are not
+  touched, the same keys only, the same 20 actions a minute (a replay slows
+  down to that; it does not fail on it). Scripted events, no `debugger`.
+- **Secrets stay the person's.** A recording never holds what was typed into
+  a secret field, so a replay cannot type it: at such a step (and at a file
+  to pick) it outlines the field, shows a notice, and waits up to five
+  minutes for the person to do it themselves. It goes on when the field is
+  filled in and left, or when they press **Continue**. What they typed is not
+  read into any answer.
+- **A check per step; no guessing.** A step's element must be found by its
+  description, and be the only one it could be: when it is not there within
+  15 seconds, or several fit and nothing tells them apart, the replay fails
+  at that step and nothing after it runs. A checkbox already in the recorded
+  state is not clicked again. When the recording went to another address
+  after a step, the page must reach an address of the same kind (same site
+  and path, numbers and ids aside) or the replay fails.
+- **Seen and recorded.** Each action shows the page notice and outline; the
+  side panel shows the step being run; the start and the end of a replay are
+  listed under "Done on your page". Each step's outcome goes to the server
+  (never typed text: only its length), where the web app shows it.
+- **No new permission.** `tabs.update` on the shared tab needs none beyond
+  what sharing already has.
+- Known limits: top frame only, like recording. Sites that insist on real
+  (trusted) input ignore scripted events. If the person submits a form
+  themselves during a manual step, the steps recorded after it may no longer
+  fit the page, and the replay fails there.
 
 ## Secrets
 

@@ -10,9 +10,11 @@ The LuckyPlans platform in the browser. Later it will be the platform's eyes
 - share the open tabs and the current page with LuckyPlans admins, and let
   them outline, scroll and (when you allow it) click and type on it,
 - record what you do on the shared page (clicks, typed text, chosen options,
-  opened addresses, your notes), so a workflow can be learned from it.
+  opened addresses, your notes), so a workflow can be learned from it,
+- replay one of your own recordings on the shared page, step by step, with
+  a check after each step (started from the web app; needs page control).
 
-What sharing, page control and recording send, and what they never do:
+What sharing, page control, recording and replay send, and what they never do:
 [SECURITY.md](SECURITY.md).
 
 Built with [WXT](https://wxt.dev) (Manifest V3), React 19, TypeScript and

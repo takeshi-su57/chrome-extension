@@ -384,6 +384,76 @@ export async function stopBrowserRecording(
   await graphqlCall(serverUrl, accessToken, STOP_BROWSER_RECORDING, { id }, fetchImpl);
 }
 
+const BROWSER_REPLAY_PLAN = /* GraphQL */ `
+  query BrowserReplayPlan($id: String!) {
+    browserReplayPlan(id: $id) {
+      id
+      title
+      steps {
+        index
+        kind
+        summary
+        value
+        expectUrl
+        expectChecked
+        target {
+          kind
+          type
+          name
+          label
+          placeholder
+          text
+          href
+          formLabel
+          context
+          ordinal
+          matches
+        }
+      }
+    }
+  }
+`;
+
+/** The steps of a running replay of the caller's own. What comes back is checked by `cleanPlan`. */
+export async function browserReplayPlan(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<unknown> {
+  const data = await graphqlCall<{ browserReplayPlan: unknown }>(
+    serverUrl,
+    accessToken,
+    BROWSER_REPLAY_PLAN,
+    { id },
+    fetchImpl,
+  );
+  return data.browserReplayPlan;
+}
+
+const REPORT_BROWSER_REPLAY = /* GraphQL */ `
+  mutation ReportBrowserReplay($input: ReportBrowserReplayInput!) {
+    reportBrowserReplay(input: $input)
+  }
+`;
+
+/** What came of a replay step. False: the replay is over on the server (stop here). */
+export async function reportBrowserReplay(
+  serverUrl: string,
+  accessToken: string,
+  input: { id: string; index: number; state: string; message: string | null },
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const data = await graphqlCall<{ reportBrowserReplay: boolean }>(
+    serverUrl,
+    accessToken,
+    REPORT_BROWSER_REPLAY,
+    { input },
+    fetchImpl,
+  );
+  return data.reportBrowserReplay;
+}
+
 /** The server closed the recording (or never had it): sending more is pointless. */
 export function isRecordingClosed(message: string): boolean {
   return /recording is closed|No such recording|at most \d+ events: stop/.test(message);

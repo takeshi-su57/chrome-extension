@@ -3,12 +3,14 @@ import { browser, type Browser } from 'wxt/browser';
 
 import {
   appendBrowserRecordingEvents,
+  browserReplayPlan,
   browserShareCommandsSubscription,
   graphqlWsUrl,
   isRecordingClosed,
   isUnknownToServer,
   pendingBrowserShareCommands,
   publishBrowserShare,
+  reportBrowserReplay,
   reportBrowserShareCommand,
   SERVER_LEVELS,
   startBrowserRecording,
@@ -24,6 +26,7 @@ import {
   looksLikeSecret,
   type PageActionResult,
   type PageExtract,
+  type ReplayStepResult,
 } from './page-agent';
 import {
   cleanTitle,
@@ -36,6 +39,8 @@ import {
   RecordingQueue,
   type SenderLike,
 } from './page-recording';
+import { cleanPlan, REPLAY_COMMAND, type PageReplayState, type ReplayPlan } from './page-replay';
+import { runReplay } from './page-replay-runner';
 import {
   ActionBudget,
   actionRequest,
@@ -58,6 +63,7 @@ import {
   pageControlItem,
   pageControlLogItem,
   pageRecordingItem,
+  pageReplayItem,
   pageShareStatusItem,
   pageSharingItem,
   seenCommandsItem,
@@ -91,6 +97,14 @@ import { serverUrlItem } from './settings';
  * server in order. Events are sent before the next capture is, so the server
  * can keep, with each event, the page as the person saw it. Only events from
  * the top frame of the shared tab are taken.
+ *
+ * Replay (the web app's "Replay" button on one of the person's own
+ * recordings): the server sends a `replay` command naming a plan; this class
+ * fetches it and runs it on the shared tab (page-replay-runner.ts), under
+ * the "Allow page control" switch and its budget of actions a minute. It is
+ * the only thing that sends the shared tab to an address. It stops when the
+ * switch or sharing goes off, when another tab becomes the shared one, and
+ * when the person presses Stop.
  */
 export class PageShareController {
   private running = false;
@@ -118,6 +132,9 @@ export class PageShareController {
   private flushing: Promise<void> = Promise.resolve();
   /** The last tab and address recorded as opened: each is recorded once. */
   private lastLocation: string | null = null;
+  /** The replay being run: one at a time. */
+  private replaying: { id: string; tabId: number; stop: string | null; continued: boolean } | null =
+    null;
 
   start() {
     if (this.running) return;
@@ -137,6 +154,7 @@ export class PageShareController {
     if (!this.running) return;
     // Recording never outlives sharing; it ends while the session still works.
     await this.stopRecording();
+    this.stopReplay('Sharing was turned off');
     this.running = false;
     if (this.timer) clearInterval(this.timer);
     if (this.debounce) clearTimeout(this.debounce);
@@ -341,7 +359,7 @@ export class PageShareController {
    */
   private async callAgent<T>(
     tabId: number,
-    method: 'extract' | 'act' | 'record',
+    method: 'extract' | 'act' | 'record' | 'replay',
     argument: unknown,
     { immediately = false, recording }: { immediately?: boolean; recording?: boolean } = {},
   ) {
@@ -459,7 +477,8 @@ export class PageShareController {
       result = { ok: false, message: message(err), ref: null };
     }
     if (!result.ok && result.message) await this.setStatus({ error: result.message });
-    if (isControlCommand(command.type)) await this.log(command.type, result);
+    if (isControlCommand(command.type) || command.type === REPLAY_COMMAND)
+      await this.log(command.type, result);
     if (command.id) {
       const session = await this.session();
       if (session)
@@ -534,6 +553,18 @@ export class PageShareController {
           this.schedule(control ? 600 : 150);
         }
       }
+      case REPLAY_COMMAND: {
+        if (!isFreshCommand(command, Date.now()))
+          return done(false, 'That request is too old to run now: ask again');
+        try {
+          const plan = await this.prepareReplay(command.value);
+          // Runs on its own: the answer to the command is that it began.
+          void this.replay(plan);
+          return done(true, `Replaying “${plan.title}”: ${String(plan.steps.length)} steps`);
+        } catch (err) {
+          return done(false, message(err));
+        }
+      }
       default:
         return done(false, `This extension does not know "${command.type}": update it`);
     }
@@ -555,6 +586,133 @@ export class PageShareController {
         ...entries,
       ].slice(0, PAGE_CONTROL.logEntries),
     );
+  }
+
+  // ── Replay ────────────────────────────────────────────────────────────────
+
+  /** Fetches and checks the plan of a replay the server asked for. Throws with a message fit to show. */
+  private async prepareReplay(id: string | null | undefined): Promise<ReplayPlan> {
+    if (!id) throw new Error('No replay was named');
+    if (this.replaying) throw new Error('A replay is already running here: stop it first');
+    if (!(await pageControlItem.getValue()))
+      throw new Error(
+        'Page control is off: the person at this browser turns on "Allow page control" in the extension',
+      );
+    if (await pageRecordingItem.getValue())
+      throw new Error('This browser is recording: stop the recording before replaying one');
+    if (this.sharedTabId === null) throw new Error('No tab is shared right now');
+    const session = await this.session();
+    if (!session) throw new Error('Sign in first');
+    const plan = cleanPlan(await browserReplayPlan(session.serverUrl, session.accessToken, id));
+    if (typeof plan === 'string') throw new Error(plan);
+    return plan;
+  }
+
+  /** Runs a plan on the tab that is shared now, to its end or its first failed check. */
+  private async replay(plan: ReplayPlan) {
+    const tabId = this.sharedTabId;
+    if (tabId === null || this.replaying) return;
+    const run = { id: plan.id, tabId, stop: null as string | null, continued: false };
+    this.replaying = run;
+    const state: PageReplayState = {
+      id: plan.id,
+      title: plan.title,
+      total: plan.steps.length,
+      index: 0,
+      summary: null,
+      waitingForYou: false,
+      status: 'running',
+      message: null,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+    };
+    await pageReplayItem.setValue(state);
+    const patch = async (change: Partial<PageReplayState>) => {
+      Object.assign(state, change);
+      await pageReplayItem.setValue({ ...state });
+    };
+    const outcome = await runReplay(plan, {
+      now: () => Date.now(),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      halted: async () => {
+        if (run.stop) return run.stop;
+        if (!this.running) return 'Sharing was turned off';
+        if (!(await pageControlItem.getValue())) return '"Allow page control" was turned off';
+        if (this.sharedTabId !== tabId) return 'Another tab became the shared one';
+        return null;
+      },
+      takeAction: () => this.budget.take(Date.now()),
+      open: async (url) => {
+        await browser.tabs.update(tabId, { url });
+      },
+      location: async () => {
+        const tab = await browser.tabs.get(tabId).catch(() => null);
+        return tab ? { url: tab.url ?? null, loading: tab.status !== 'complete' } : null;
+      },
+      step: async (request) => {
+        const result = await this.callAgent<ReplayStepResult>(tabId, 'replay', {
+          ...request,
+          control: await pageControlItem.getValue(),
+        });
+        // The page changed: show it in the shared view.
+        if (!request.probe && request.kind !== 'manual') this.schedule(600);
+        return result;
+      },
+      report: async (index, stepState, text) => {
+        for (let attempt = 0; ; attempt++) {
+          const session = await this.session();
+          if (!session) throw new Error('signed out');
+          try {
+            return await reportBrowserReplay(session.serverUrl, session.accessToken, {
+              id: plan.id,
+              index,
+              state: stepState,
+              message: text,
+            });
+          } catch (err) {
+            if (attempt >= 2) throw err;
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+          }
+        }
+      },
+      progress: (change) => patch(change),
+      continued: () => {
+        const yes = run.continued;
+        run.continued = false;
+        return yes;
+      },
+    });
+    this.replaying = null;
+    await patch({
+      status: outcome.status,
+      message: outcome.message,
+      index: outcome.index,
+      waitingForYou: false,
+      endedAt: new Date().toISOString(),
+    });
+    await this.log(REPLAY_COMMAND, {
+      ok: outcome.status === 'done',
+      message:
+        outcome.status === 'done'
+          ? `Replay of “${plan.title}” finished: ${String(plan.steps.length)} steps`
+          : `Replay of “${plan.title}” ${outcome.status} at step ${String(outcome.index + 1)}${outcome.message ? `: ${outcome.message}` : ''}`,
+      ref: null,
+    });
+    this.schedule(300);
+  }
+
+  /** Stops the replay before its next step. False when none is running. */
+  stopReplay(reason = 'Stopped in the extension'): boolean {
+    if (!this.replaying) return false;
+    this.replaying.stop ??= reason;
+    return true;
+  }
+
+  /** The person did their part of the step the replay waits at. */
+  continueReplay(): boolean {
+    if (!this.replaying) return false;
+    this.replaying.continued = true;
+    return true;
   }
 
   // ── Recording ─────────────────────────────────────────────────────────────
@@ -624,8 +782,15 @@ export class PageShareController {
   /** A note the person writes about what they are doing. Throws with a message fit to show. */
   async addRecordingNote(text: string) {
     if (!(await pageRecordingItem.getValue())) throw new Error('Start recording first');
+    // Where the shared tab is now: the status is as old as the last publish.
+    const tab =
+      this.sharedTabId === null ? null : await browser.tabs.get(this.sharedTabId).catch(() => null);
     const status = await pageShareStatusItem.getValue();
-    const event = note(text, { url: status?.sharedUrl, title: status?.sharedTitle }, new Date());
+    const event = note(
+      text,
+      { url: tab?.url ?? status?.sharedUrl, title: tab?.title ?? status?.sharedTitle },
+      new Date(),
+    );
     if (!event) throw new Error('Write the note first');
     if (looksLikeSecret(event.value ?? ''))
       throw new Error('That looks like a key or a recovery phrase: it is not kept');
