@@ -4,7 +4,7 @@ import { defineBackground } from 'wxt/utils/define-background';
 import { signInWithPassword } from '@/lib/api';
 import { onMessage } from '@/lib/messaging';
 import { PageShareController } from '@/lib/page-share-controller';
-import { pageSharingItem } from '@/lib/page-share-state';
+import { pageControlItem, pageSharingItem } from '@/lib/page-share-state';
 import { pingServer } from '@/lib/ping';
 import { hasNewerBuildOnDisk } from '@/lib/self-update';
 import {
@@ -71,6 +71,8 @@ export default defineBackground(() => {
     if (change.status === 'complete' || change.title !== undefined) onTabsChanged();
   });
   browser.windows.onFocusChanged.addListener(onTabsChanged);
+  // The server shows whether control is allowed: tell it at once.
+  pageControlItem.watch(onTabsChanged);
   sessionItem.watch(() => {
     pageShare.onSessionChanged();
   });

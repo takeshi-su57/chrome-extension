@@ -102,6 +102,7 @@ export interface BrowserElementInput {
   width: number;
   height: number;
   visible: boolean;
+  disabled?: boolean;
 }
 
 export interface BrowserSnapshotInput {
@@ -118,6 +119,10 @@ export interface BrowserSnapshotInput {
   elements?: BrowserElementInput[];
   elementsTruncated?: boolean;
   highlightedRef?: string | null;
+  /** Names the document: a command made for another one is refused (page-agent.ts). */
+  pageId?: string;
+  scrollX?: number;
+  scrollY?: number;
 }
 
 export interface PublishBrowserShareInput {
@@ -125,6 +130,8 @@ export interface PublishBrowserShareInput {
   extensionVersion?: string | null;
   sharedTabId?: number | null;
   problem?: string | null;
+  /** The side panel's "Allow page control" switch. */
+  controlAllowed?: boolean;
   tabs: BrowserTabInput[];
   /** Omitted when the capture did not change; the server keeps the last one. */
   snapshot?: BrowserSnapshotInput | null;
@@ -184,31 +191,53 @@ async function graphqlCall<T>(
 export interface BrowserShareCommand {
   /** Absent from a server that does not take answers yet. */
   id?: string | null;
-  /** "share-tab", "pause", "highlight" or "clear-highlight". */
+  /** share-tab, pause, highlight, clear-highlight, scroll, click, type, select or press. */
   type: string;
   tabId: number | null;
-  /** For "highlight": a ref this extension listed. */
+  /** The target: a ref this extension listed, a viewport point, or text the page shows. */
   ref?: string | null;
+  x?: number | null;
+  y?: number | null;
+  targetText?: string | null;
+  /** The text to type, the option to select, the key to press, or the scroll move. */
+  value?: string | null;
+  /** The document the command was made for, and where it was scrolled. */
+  pageId?: string | null;
+  scrollX?: number | null;
+  scrollY?: number | null;
+  /** The label the element had when the command was made. */
+  expect?: string | null;
   issuedAt: string;
 }
 
-const COMMAND_FIELDS = 'id type tabId ref issuedAt';
+/**
+ * What a server knows, newest first: page control, command ids and element
+ * refs (extension 0.5), or neither. The extension starts at the top and steps
+ * down when the server refuses a field.
+ */
+export const SERVER_LEVELS = ['control', 'elements', 'legacy'] as const;
+export type ServerLevel = (typeof SERVER_LEVELS)[number];
 
-/** `legacy`: for a server that has no command ids and refs yet. */
-export function browserShareCommandsSubscription(legacy = false): string {
+const COMMAND_FIELDS: Record<ServerLevel, string> = {
+  control: 'id type tabId ref x y targetText value pageId scrollX scrollY expect issuedAt',
+  elements: 'id type tabId ref issuedAt',
+  legacy: 'type tabId issuedAt',
+};
+
+export function browserShareCommandsSubscription(level: ServerLevel = 'control'): string {
   return /* GraphQL */ `
   subscription BrowserShareCommands {
     browserShareCommands {
-      ${legacy ? 'type tabId issuedAt' : COMMAND_FIELDS}
+      ${COMMAND_FIELDS[level]}
     }
   }
 `;
 }
 
-const PENDING_BROWSER_SHARE_COMMANDS = /* GraphQL */ `
+const pendingQuery = (level: ServerLevel) => /* GraphQL */ `
   query PendingBrowserShareCommands {
     pendingBrowserShareCommands {
-      ${COMMAND_FIELDS}
+      ${COMMAND_FIELDS[level]}
     }
   }
 `;
@@ -217,12 +246,13 @@ const PENDING_BROWSER_SHARE_COMMANDS = /* GraphQL */ `
 export async function pendingBrowserShareCommands(
   serverUrl: string,
   accessToken: string,
+  level: ServerLevel = 'control',
   fetchImpl: typeof fetch = fetch,
 ): Promise<BrowserShareCommand[]> {
   const data = await graphqlCall<{ pendingBrowserShareCommands: BrowserShareCommand[] }>(
     serverUrl,
     accessToken,
-    PENDING_BROWSER_SHARE_COMMANDS,
+    pendingQuery(level),
     {},
     fetchImpl,
   );
@@ -239,7 +269,7 @@ const REPORT_BROWSER_SHARE_COMMAND = /* GraphQL */ `
 export async function reportBrowserShareCommand(
   serverUrl: string,
   accessToken: string,
-  input: { id: string; ok: boolean; message?: string | null },
+  input: { id: string; ok: boolean; message?: string | null; ref?: string | null },
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
   await graphqlCall(serverUrl, accessToken, REPORT_BROWSER_SHARE_COMMAND, { input }, fetchImpl);

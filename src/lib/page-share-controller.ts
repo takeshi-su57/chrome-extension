@@ -8,26 +8,37 @@ import {
   pendingBrowserShareCommands,
   publishBrowserShare,
   reportBrowserShareCommand,
+  SERVER_LEVELS,
   type BrowserShareCommand,
   type BrowserSnapshotInput,
+  type PublishBrowserShareInput,
+  type ServerLevel,
 } from './api';
-import { extractPage, highlightElement, PAGE_DOM } from './page-dom';
+import { callPageAgent, type PageActionResult, type PageExtract } from './page-agent';
 import {
+  ActionBudget,
+  actionRequest,
   buildPublish,
   chooseSharedTab,
   cleanPageText,
   dataUrlBytes,
+  forServer,
+  isControlCommand,
+  isFreshCommand,
+  PAGE_CONTROL,
   PAGE_SHARE,
   restrictedReason,
   SeenCommands,
   stopPublish,
   toTabInputs,
-  withoutElements,
 } from './page-share';
 import {
   ALL_SITES,
+  pageControlItem,
+  pageControlLogItem,
   pageShareStatusItem,
   pageSharingItem,
+  seenCommandsItem,
   type PageShareStatus,
 } from './page-share-state';
 import { sessionFor, type Session } from './session';
@@ -38,9 +49,15 @@ import { serverUrlItem } from './settings';
  * switch is on it sends the open tabs and the shared page (screenshot +
  * text + the page's forms, fields, buttons and links) to the server every 5 s
  * and on tab/window changes, and takes the web app's and the page assistant's
- * commands (share a tab, pause, outline an element): pushed over graphql-ws
- * and, in case that channel is down, asked for with every publish. Each
- * command is answered, so the web app shows what came of it. The open WebSocket (keepAlive
+ * commands: pushed over graphql-ws and, in case that channel is down, asked
+ * for with every publish. Commands run one at a time, once each, and each is
+ * answered, so the web app shows what came of it.
+ *
+ * Commands that only look (share a tab, pause, outline, scroll) run while
+ * sharing is on. Commands that change the page (click, type, select, press)
+ * run only while the side panel's "Allow page control" switch is on too, at
+ * most 20 a minute, and each is written to the side panel's log. What may be
+ * done to which element is the page agent's decision (page-agent.ts). The open WebSocket (keepAlive
  * pings every 15 s) keeps the worker alive while sharing (Chrome 116+);
  * if Chrome restarts the worker anyway, background.ts starts this again
  * from the stored switch.
@@ -58,8 +75,12 @@ export class PageShareController {
   private sharedTabId: number | null = null;
   private commands: { client: Client; key: string } | null = null;
   private readonly seen = new SeenCommands();
-  /** False once this server refused the newer fields and operations (an older release). */
-  private serverKnowsElements = true;
+  private seenLoaded: Promise<void> | null = null;
+  /** Commands run one after another: the page changes under each. */
+  private queue: Promise<void> = Promise.resolve();
+  private readonly budget = new ActionBudget();
+  /** What this server knows; steps down when it refuses a newer field or operation. */
+  private level: ServerLevel = 'control';
   private readonly version = browser.runtime.getManifest().version;
 
   start() {
@@ -68,7 +89,7 @@ export class PageShareController {
     this.lastSent = null; // the first publish always carries the capture
     this.followTabId = null;
     this.sharedTabId = null;
-    this.serverKnowsElements = true;
+    this.level = 'control';
     void this.setStatus({ on: true, error: null });
     this.schedule(0);
     this.timer = setInterval(() => {
@@ -83,6 +104,8 @@ export class PageShareController {
     if (this.debounce) clearTimeout(this.debounce);
     this.timer = this.debounce = null;
     this.closeCommands();
+    // Control never outlives sharing: it is turned on again by hand.
+    await pageControlItem.setValue(false);
     const session = await this.session();
     if (session) {
       // Tell the server once, so it forgets the capture.
@@ -104,7 +127,7 @@ export class PageShareController {
   onSessionChanged() {
     this.closeCommands();
     this.lastSent = null;
-    this.serverKnowsElements = true;
+    this.level = 'control';
     this.onBrowserEvent();
   }
 
@@ -180,6 +203,7 @@ export class PageShareController {
     }
 
     const { input, sent } = buildPublish({
+      controlAllowed: await pageControlItem.getValue(),
       version: this.version,
       tabs: toTabInputs(tabs),
       shared: shared?.id !== undefined ? { tabId: shared.id } : null,
@@ -212,30 +236,55 @@ export class PageShareController {
     await this.pollCommands(session);
   }
 
-  /** Publishes; a server older than page elements gets the capture without them from then on. */
-  private async send(session: Session, input: Parameters<typeof publishBrowserShare>[2]) {
-    if (!this.serverKnowsElements) {
-      await publishBrowserShare(session.serverUrl, session.accessToken, withoutElements(input));
-      return;
+  /** Publishes; an older server gets the capture as it knows it from then on. */
+  private async send(session: Session, input: PublishBrowserShareInput) {
+    for (;;) {
+      try {
+        await publishBrowserShare(
+          session.serverUrl,
+          session.accessToken,
+          forServer(input, this.level),
+        );
+        return;
+      } catch (err) {
+        if (!isUnknownToServer(message(err)) || !this.stepDown()) throw err;
+      }
     }
-    try {
-      await publishBrowserShare(session.serverUrl, session.accessToken, input);
-    } catch (err) {
-      if (!isUnknownToServer(message(err))) throw err;
-      this.serverKnowsElements = false;
-      await publishBrowserShare(session.serverUrl, session.accessToken, withoutElements(input));
-    }
+  }
+
+  /** The next older server level; false when there is none. */
+  private stepDown(): boolean {
+    const next = SERVER_LEVELS[SERVER_LEVELS.indexOf(this.level) + 1];
+    if (!next) return false;
+    this.level = next;
+    return true;
   }
 
   /** Commands the push channel did not deliver. Best effort: the next publish asks again. */
   private async pollCommands(session: Session) {
-    if (!this.serverKnowsElements) return;
+    if (this.level === 'legacy') return;
     try {
-      const pending = await pendingBrowserShareCommands(session.serverUrl, session.accessToken);
-      for (const command of pending) await this.onCommand(command);
+      const pending = await pendingBrowserShareCommands(
+        session.serverUrl,
+        session.accessToken,
+        this.level,
+      );
+      for (const command of pending) this.onCommand(command);
     } catch (err) {
-      if (isUnknownToServer(message(err))) this.serverKnowsElements = false;
+      if (isUnknownToServer(message(err))) this.stepDown();
     }
+  }
+
+  /** Puts the page agent in the tab (idempotent) and calls it. */
+  private async callAgent<T>(tabId: number, method: 'extract' | 'act', argument: unknown) {
+    await browser.scripting.executeScript({ target: { tabId }, files: ['/page-agent.js'] });
+    const [frame] = await browser.scripting.executeScript({
+      target: { tabId },
+      func: callPageAgent,
+      args: [method, argument ?? null],
+    });
+    const result: unknown = frame?.result;
+    return (result ?? null) as T | null;
   }
 
   private async capture(tab: Browser.tabs.Tab & { id: number }): Promise<BrowserSnapshotInput> {
@@ -247,19 +296,8 @@ export class PageShareController {
     if (dataUrlBytes(screenshot) > PAGE_SHARE.maxScreenshotBytes) {
       throw new Error('the screenshot is too large even at low quality');
     }
-    const [frame] = await browser.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: extractPage,
-      args: [PAGE_DOM.maxElements, PAGE_DOM.maxChars],
-    });
-    const page = frame?.result ?? {
-      text: '',
-      viewportWidth: 0,
-      viewportHeight: 0,
-      elements: [],
-      elementsTruncated: false,
-      highlightedRef: null,
-    };
+    const page = await this.callAgent<PageExtract>(tab.id, 'extract', null);
+    if (!page) throw new Error('the page did not answer');
     const { text, truncated } = cleanPageText(page.text);
     return {
       tabId: tab.id,
@@ -273,6 +311,9 @@ export class PageShareController {
       elements: page.elements,
       elementsTruncated: page.elementsTruncated,
       highlightedRef: page.highlightedRef,
+      pageId: page.pageId,
+      scrollX: page.scrollX,
+      scrollY: page.scrollY,
     };
   }
 
@@ -294,23 +335,24 @@ export class PageShareController {
         },
       },
     });
-    const listen = (legacy: boolean) => {
+    const listen = (level: ServerLevel) => {
       client.subscribe<{ browserShareCommands: BrowserShareCommand }>(
-        { query: browserShareCommandsSubscription(legacy) },
+        { query: browserShareCommandsSubscription(level) },
         {
           next: ({ data }) => {
-            if (data?.browserShareCommands) void this.onCommand(data.browserShareCommands);
+            if (data?.browserShareCommands) this.onCommand(data.browserShareCommands);
           },
           error: (err: unknown) => {
-            // A server before command ids: listen the old way (share a tab, pause).
-            if (!legacy && isUnknownToServer(message(err))) listen(true);
+            // An older server: listen for what it knows.
+            const older = SERVER_LEVELS[SERVER_LEVELS.indexOf(level) + 1];
+            if (older && isUnknownToServer(message(err))) listen(older);
             else void this.setStatus({ error: `Command channel: ${message(err)}` });
           },
           complete: () => undefined,
         },
       );
     };
-    listen(false);
+    listen(this.level);
     this.commands = { client, key };
   }
 
@@ -320,39 +362,55 @@ export class PageShareController {
     this.commands = null;
   }
 
-  /**
-   * The web app or the page assistant asked for something. Only acted on
-   * while sharing is on, once per command, and answered so they see the result.
-   */
-  private async onCommand(command: BrowserShareCommand) {
-    if (!this.running || !this.seen.first(command.id)) return;
-    let result: { ok: boolean; message: string | null };
+  /** The web app or the page assistant asked for something: queued, so commands run one at a time. */
+  private onCommand(command: BrowserShareCommand) {
+    this.queue = this.queue.then(() => this.handle(command)).catch(() => undefined);
+  }
+
+  /** Runs a command once, while sharing is on, and answers it so they see the result. */
+  private async handle(command: BrowserShareCommand) {
+    if (!this.running) return;
+    // Ids outlive a worker restart: a click must never run twice.
+    this.seenLoaded ??= seenCommandsItem.getValue().then((ids) => {
+      this.seen.remember(ids);
+    });
+    await this.seenLoaded;
+    if (!this.seen.first(command.id)) return;
+    if (command.id) await seenCommandsItem.setValue(this.seen.list());
+
+    let result: PageActionResult;
     try {
       result = await this.run(command);
     } catch (err) {
-      result = { ok: false, message: message(err) };
+      result = { ok: false, message: message(err), ref: null };
     }
     if (!result.ok && result.message) await this.setStatus({ error: result.message });
+    if (isControlCommand(command.type)) await this.log(command.type, result);
     if (command.id) {
       const session = await this.session();
       if (session)
         await reportBrowserShareCommand(session.serverUrl, session.accessToken, {
           id: command.id,
-          ...result,
+          ok: result.ok,
+          message: result.message,
+          ...(this.level === 'control' ? { ref: result.ref } : {}),
         }).catch(() => undefined);
     }
     // Pause last: the answer above still goes out while the switch is on.
     if (command.type === 'pause') await pageSharingItem.setValue(false); // background.ts stops us
   }
 
-  private async run(
-    command: BrowserShareCommand,
-  ): Promise<{ ok: boolean; message: string | null }> {
+  private async run(command: BrowserShareCommand): Promise<PageActionResult> {
+    const done = (ok: boolean, text: string | null): PageActionResult => ({
+      ok,
+      message: text,
+      ref: null,
+    });
     switch (command.type) {
       case 'pause':
-        return { ok: true, message: null };
+        return done(true, null);
       case 'share-tab': {
-        if (typeof command.tabId !== 'number') return { ok: false, message: 'No tab was named' };
+        if (typeof command.tabId !== 'number') return done(false, 'No tab was named');
         // Shared from now on, even when the person goes back to the LuckyPlans tab.
         this.followTabId = command.tabId;
         try {
@@ -360,36 +418,69 @@ export class PageShareController {
           if (tab?.windowId !== undefined)
             await browser.windows.update(tab.windowId, { focused: true });
         } catch (err) {
-          return { ok: false, message: `Could not switch to that tab: ${message(err)}` };
+          return done(false, `Could not switch to that tab: ${message(err)}`);
         } finally {
           this.schedule(100);
         }
-        return { ok: true, message: null };
+        return done(true, null);
       }
       case 'highlight':
-      case 'clear-highlight': {
-        const ref = command.type === 'highlight' ? (command.ref ?? null) : null;
-        // Only a ref this extension issued (page-dom.ts) is looked up; nothing else reaches the page.
-        if (command.type === 'highlight' && !/^e[1-9]\d{0,6}$/.test(ref ?? ''))
-          return { ok: false, message: 'No element was named' };
-        if (this.sharedTabId === null) return { ok: false, message: 'No tab is shared right now' };
+      case 'clear-highlight':
+      case 'scroll':
+      case 'click':
+      case 'type':
+      case 'select':
+      case 'press': {
+        const control = isControlCommand(command.type);
+        if (!isFreshCommand(command, Date.now()))
+          return done(false, 'That request is too old to run now: ask again');
+        const allowed = await pageControlItem.getValue();
+        if (control && !allowed)
+          return done(
+            false,
+            'Page control is off: the person at this browser turns on "Allow page control" in the extension',
+          );
+        if (control && !this.budget.take(Date.now()))
+          return done(
+            false,
+            `More than ${String(PAGE_CONTROL.maxActionsPerMinute)} actions in a minute: wait a moment`,
+          );
+        if (this.sharedTabId === null) return done(false, 'No tab is shared right now');
         try {
-          const [frame] = await browser.scripting.executeScript({
-            target: { tabId: this.sharedTabId },
-            func: highlightElement,
-            args: [ref],
-          });
-          return frame?.result ?? { ok: false, message: 'The page did not answer' };
+          const result = await this.callAgent<PageActionResult>(
+            this.sharedTabId,
+            'act',
+            actionRequest(command, allowed),
+          );
+          return result ?? done(false, 'The page did not answer');
         } catch (err) {
-          return { ok: false, message: `Could not reach the page: ${message(err)}` };
+          return done(false, `Could not reach the page: ${message(err)}`);
         } finally {
-          // The outline is on the page: capture it for the shared view.
-          this.schedule(150);
+          // The page changed: capture it for the shared view (a click may load something first).
+          this.schedule(control ? 600 : 150);
         }
       }
       default:
-        return { ok: false, message: `This extension does not know "${command.type}": update it` };
+        return done(false, `This extension does not know "${command.type}": update it`);
     }
+  }
+
+  /** What was done on request, for the person at this browser (side panel). Never the typed text. */
+  private async log(type: string, result: PageActionResult) {
+    const status = await pageShareStatusItem.getValue();
+    const entries = await pageControlLogItem.getValue();
+    await pageControlLogItem.setValue(
+      [
+        {
+          at: new Date().toISOString(),
+          type,
+          ok: result.ok,
+          message: result.message ?? (result.ok ? 'Done' : 'Failed'),
+          url: status?.sharedUrl ?? null,
+        },
+        ...entries,
+      ].slice(0, PAGE_CONTROL.logEntries),
+    );
   }
 
   private async session(): Promise<Session | null> {

@@ -1,0 +1,801 @@
+/**
+ * The page agent: the only code page sharing runs inside a shared page. It
+ * is installed in the tab's isolated world by the `page-agent` unlisted
+ * script (entrypoints/page-agent.ts) and called by the background through
+ * `callPageAgent` (page-share-controller.ts).
+ *
+ * It does two things:
+ *  - `extract`: lists the page's forms, fields, buttons and links, gives each
+ *    a ref ("e12") and reports the page's text. Field values are never read
+ *    into what is sent.
+ *  - `act`: outlines, scrolls to, clicks, types into, selects in or presses a
+ *    key on ONE element, and says what it did.
+ *
+ * What an action may name: a ref this agent issued, a point of the viewport,
+ * or text the page shows. Never a selector, HTML or code: the server and the
+ * page assistant cannot make this file look anything up but those three.
+ *
+ * Guards that hold whatever the server sends (SECURITY.md, "Page control"):
+ *  - a request for another document (the page reloaded: `pageId` differs), a
+ *    point on a page that scrolled since, or an element whose label changed
+ *    since (`expect`) is refused;
+ *  - hidden, disabled and covered elements are not acted on;
+ *  - nothing is typed into password, card, one-time-code or other secret
+ *    fields, and nothing that looks like a private key or recovery phrase is
+ *    typed anywhere;
+ *  - every click, typed text, selection and key press shows a notice on the
+ *    page.
+ * Whether control is allowed at all is the background's decision (the side
+ * panel's "Allow page control" switch); this file is told with `control`.
+ */
+
+export const PAGE_AGENT_VERSION = 2;
+
+export const PAGE_LIMITS = {
+  maxElements: 400,
+  maxChars: 120,
+  /** Elements found by point or text that the list keeps until the page reloads. */
+  maxPinned: 50,
+  maxTypeChars: 2_000,
+  maxTargetTextChars: 200,
+} as const;
+
+export interface PageElement {
+  ref: string;
+  /** form, input, textarea, select, button, link, or other (found by point or text). */
+  kind: string;
+  /** The input type; for "other", the tag name. */
+  type: string | null;
+  name: string | null;
+  label: string | null;
+  placeholder: string | null;
+  formRef: string | null;
+  /** Viewport position, CSS pixels. */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+  disabled: boolean;
+}
+
+export interface PageExtract {
+  /** Names this document: a request made for another one is refused. */
+  pageId: string;
+  text: string;
+  viewportWidth: number;
+  viewportHeight: number;
+  scrollX: number;
+  scrollY: number;
+  elements: PageElement[];
+  elementsTruncated: boolean;
+  highlightedRef: string | null;
+}
+
+export const VIEW_ACTIONS = ['highlight', 'clear-highlight', 'scroll'] as const;
+/** Actions that change the page: only while "Allow page control" is on. */
+export const CONTROL_ACTIONS = ['click', 'type', 'select', 'press'] as const;
+export type PageActionType = (typeof VIEW_ACTIONS)[number] | (typeof CONTROL_ACTIONS)[number];
+
+export const PRESS_KEYS = [
+  'Enter',
+  'Escape',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+] as const;
+export const SCROLL_MOVES = ['down', 'up', 'top', 'bottom'] as const;
+
+export interface PageActionRequest {
+  action: string;
+  /** The background's switch: without it, control actions are refused here too. */
+  control: boolean;
+  /** The document the request was made for (from a capture). */
+  pageId?: string | null;
+  /** Target, one of: a ref, a viewport point, or text the page shows. */
+  ref?: string | null;
+  x?: number | null;
+  y?: number | null;
+  targetText?: string | null;
+  /** For a point: where the page was scrolled in the capture it was picked from. */
+  scrollX?: number | null;
+  scrollY?: number | null;
+  /** The text to type, the option to select, the key to press, or the scroll move. */
+  value?: string | null;
+  /** The label the element had when the request was made. */
+  expect?: string | null;
+}
+
+export interface PageActionResult {
+  ok: boolean;
+  message: string | null;
+  /** The element acted on, as the next capture lists it. */
+  ref: string | null;
+}
+
+export interface PageAgent {
+  version: number;
+  extract(maxElements?: number, maxChars?: number): PageExtract;
+  act(request: PageActionRequest): PageActionResult;
+}
+
+const LISTED =
+  'form,input,textarea,select,button,summary,a[href],[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="switch"],[role="option"],[role="combobox"],[role="textbox"],[contenteditable=""],[contenteditable="true"]';
+/** What a point or a text match is widened to: the control it sits in. */
+const ACTIONABLE = `${LISTED.replace(/^form,/, '')},label`;
+const BUTTON_INPUTS = ['button', 'submit', 'reset', 'image'];
+const BUTTON_ROLES = ['button', 'tab', 'menuitem', 'checkbox', 'radio', 'switch', 'option'];
+const TYPEABLE_INPUTS = [
+  'text',
+  'search',
+  'email',
+  'url',
+  'tel',
+  'number',
+  'date',
+  'time',
+  'datetime-local',
+  'month',
+  'week',
+];
+const SECRET_AUTOCOMPLETE = /\b(cc-[a-z-]+|current-password|new-password|one-time-code)\b/i;
+const SECRET_NAME =
+  /pass(word|code|phrase)|passwd|seed|mnemonic|recovery|private.?key|secret|cvv|cvc|card.?number|\botp\b|2fa|\bpin\b/i;
+const MARK = 'data-luckyplans-highlight';
+const NOTICE = 'data-luckyplans-notice';
+const OUTLINE: [property: string, value: string][] = [
+  ['outline', '3px solid #f59e0b'],
+  ['outline-offset', '2px'],
+  ['box-shadow', '0 0 0 6px rgba(245, 158, 11, 0.35)'],
+];
+
+const fail = (message: string): PageActionResult => ({ ok: false, message, ref: null });
+
+/** Text that is a private key or a recovery phrase, whatever the field. */
+export function looksLikeSecret(value: string): boolean {
+  const text = value.trim();
+  if (/^(0x)?[0-9a-f]{64}$/i.test(text)) return true;
+  const words = text.split(/\s+/);
+  return [12, 15, 18, 21, 24].includes(words.length) && words.every((w) => /^[a-z]{3,8}$/.test(w));
+}
+
+/** A new agent for this document. `installPageAgent` keeps one per page. */
+export function createPageAgent(): PageAgent {
+  // getRandomValues, not randomUUID: that one does not exist on http pages.
+  const pageId = [...crypto.getRandomValues(new Uint8Array(6))]
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+  let next = 1;
+  const refs = new WeakMap<Element, string>();
+  const byRef = new Map<string, WeakRef<Element>>();
+  /** Elements found by point or text: listed (as "other") until they leave the page. */
+  let pinned: WeakRef<Element>[] = [];
+  let highlighted: {
+    ref: string;
+    element: WeakRef<HTMLElement>;
+    /** The element's own inline values, put back when the outline goes. */
+    previous: [property: string, value: string, priority: string][];
+  } | null = null;
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clean = (value: string | null | undefined, max: number = PAGE_LIMITS.maxChars) => {
+    const text = (value ?? '').replace(/\s+/g, ' ').trim();
+    return text ? text.slice(0, max) : null;
+  };
+  const textOf = (el: Element | null | undefined, max?: number): string | null =>
+    el ? clean((el as HTMLElement).innerText || el.textContent, max) : null;
+
+  const refOf = (el: Element): string => {
+    let ref = refs.get(el);
+    if (!ref) {
+      ref = `e${String(next++)}`;
+      refs.set(el, ref);
+      byRef.set(ref, new WeakRef(el));
+    }
+    return ref;
+  };
+
+  const kindOf = (el: Element): string | null => {
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute('role') ?? '';
+    if (tag === 'form') return 'form';
+    if (tag === 'input') {
+      const type = (el as HTMLInputElement).type;
+      // A hidden input is nothing to look at, and its name may be a token's.
+      if (type === 'hidden') return null;
+      return BUTTON_INPUTS.includes(type) ? 'button' : 'input';
+    }
+    if (tag === 'textarea' || tag === 'select') return tag;
+    if (tag === 'button' || tag === 'summary' || BUTTON_ROLES.includes(role)) return 'button';
+    if (tag === 'a') return el.hasAttribute('href') ? 'link' : null;
+    if (role === 'link') return 'link';
+    if (role === 'combobox') return 'select';
+    if (role === 'textbox' || (el as HTMLElement).isContentEditable) return 'textarea';
+    return null;
+  };
+
+  const labelOf = (el: Element, kind: string, max?: number): string | null => {
+    const aria = clean(el.getAttribute('aria-label'), max);
+    if (aria) return aria;
+    const labelledBy = el.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      const joined = clean(
+        labelledBy
+          .split(/\s+/)
+          .map((id) => document.getElementById(id)?.textContent ?? '')
+          .join(' '),
+        max,
+      );
+      if (joined) return joined;
+    }
+    const title = () => clean(el.getAttribute('title'), max);
+    if (kind === 'button') {
+      const input = el as HTMLInputElement;
+      return (
+        textOf(el, max) ??
+        (el.tagName === 'INPUT' ? clean(input.value || input.alt, max) : null) ??
+        title()
+      );
+    }
+    if (kind === 'link' || kind === 'other') {
+      return textOf(el, max) ?? title() ?? clean(el.querySelector('img')?.getAttribute('alt'), max);
+    }
+    if (kind === 'form') {
+      return textOf(el.querySelector('legend,h1,h2,h3,h4,h5,h6'), max) ?? title();
+    }
+    // Only form controls have `labels`; a contenteditable box does not.
+    const labels = (el as Partial<HTMLInputElement>).labels;
+    return textOf(labels?.[0], max) ?? textOf(el.closest('label'), max) ?? title();
+  };
+
+  const isVisible = (el: Element): boolean => {
+    const rect = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return (
+      rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none'
+    );
+  };
+  const isDisabled = (el: Element): boolean =>
+    el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true';
+
+  /** How an element is named in a message: its label in quotes, else its tag. */
+  const describe = (el: Element): string => {
+    const label =
+      labelOf(el, kindOf(el) ?? 'other', 60) ?? clean(el.getAttribute('placeholder'), 60);
+    return label ? `“${label}”` : `<${el.tagName.toLowerCase()}>`;
+  };
+
+  const listed = (
+    root: Document | ShadowRoot,
+    out: { el: Element; kind: string }[],
+    cap: number,
+  ) => {
+    for (const el of root.querySelectorAll('*')) {
+      if (out.length >= cap) return;
+      if (el.matches(LISTED)) {
+        const kind = kindOf(el);
+        if (kind) out.push({ el, kind });
+      }
+      if (el.shadowRoot) listed(el.shadowRoot, out, cap);
+    }
+  };
+
+  const toElement = (el: Element, kind: string, maxChars: number): PageElement => {
+    const rect = el.getBoundingClientRect();
+    const form =
+      kind === 'form' ? null : ((el as HTMLInputElement).form ?? el.closest('form') ?? null);
+    return {
+      ref: refOf(el),
+      kind,
+      type:
+        kind === 'other'
+          ? el.tagName.toLowerCase()
+          : el.tagName === 'INPUT' || el.tagName === 'BUTTON'
+            ? clean((el as HTMLInputElement).type, maxChars)
+            : null,
+      name: clean(el.getAttribute('name'), maxChars) ?? clean(el.id, maxChars),
+      label: labelOf(el, kind, maxChars),
+      placeholder: clean(el.getAttribute('placeholder'), maxChars),
+      formRef: form ? refOf(form) : null,
+      x: Math.round(rect.x),
+      y: Math.round(rect.y),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+      visible: isVisible(el),
+      disabled: isDisabled(el),
+    };
+  };
+
+  function extract(
+    maxElements: number = PAGE_LIMITS.maxElements,
+    maxChars: number = PAGE_LIMITS.maxChars,
+  ): PageExtract {
+    const HARD_CAP = 5_000;
+    const found: { el: Element; kind: string }[] = [];
+    listed(document, found, HARD_CAP);
+
+    // Over the limit, forms and fields stay and links go first.
+    let chosen = found;
+    let truncated = found.length >= HARD_CAP;
+    if (found.length > maxElements) {
+      truncated = true;
+      const keep = new Set<Element>();
+      for (const wanted of [(k: string) => k !== 'link', (k: string) => k === 'link']) {
+        for (const f of found) {
+          if (keep.size >= maxElements) break;
+          if (wanted(f.kind)) keep.add(f.el);
+        }
+      }
+      chosen = found.filter((f) => keep.has(f.el));
+    }
+
+    // Elements found by point or text stay listed while they are on the page.
+    pinned = pinned.filter((weak) => weak.deref()?.isConnected);
+    const inList = new Set(chosen.map((f) => f.el));
+    const others = pinned
+      .map((weak) => weak.deref())
+      .filter((el): el is Element => Boolean(el) && !inList.has(el as Element))
+      .map((el) => ({ el, kind: kindOf(el) ?? 'other' }));
+
+    const elements = [...chosen, ...others].map(({ el, kind }) => toElement(el, kind, maxChars));
+
+    // Refs of elements that left the page are forgotten.
+    for (const [ref, weak] of byRef) {
+      if (!weak.deref()?.isConnected) byRef.delete(ref);
+    }
+    const marked = highlighted?.element.deref();
+    const highlightedRef =
+      highlighted && marked?.isConnected && marked.hasAttribute(MARK) ? highlighted.ref : null;
+
+    return {
+      pageId,
+      // body is null on some documents (e.g. a bare SVG), despite the DOM typings.
+      text: (document.body as HTMLElement | null)?.innerText ?? '',
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      scrollX: Math.round(window.scrollX),
+      scrollY: Math.round(window.scrollY),
+      elements,
+      elementsTruncated: truncated,
+      highlightedRef:
+        highlightedRef && elements.some((e) => e.ref === highlightedRef) ? highlightedRef : null,
+    };
+  }
+
+  // ── Finding the target ────────────────────────────────────────────────────
+
+  /** The innermost element at a viewport point, open shadow roots included. */
+  const elementAt = (x: number, y: number): Element | null => {
+    let el = document.elementFromPoint(x, y);
+    for (let depth = 0; el?.shadowRoot && depth < 20; depth++) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+
+  /** A point or a text match names the control it sits in, when it sits in one. */
+  const widen = (el: Element): Element => el.closest(ACTIONABLE) ?? el;
+
+  const byText = (query: string): Element | PageActionResult => {
+    const wanted = query.toLowerCase();
+    // A field has no text of its own: its label or placeholder names it.
+    const controls: { el: Element; kind: string }[] = [];
+    listed(document, controls, 5_000);
+    const named = controls.filter(
+      ({ el, kind }) =>
+        isVisible(el) &&
+        [labelOf(el, kind, PAGE_LIMITS.maxTargetTextChars), clean(el.getAttribute('placeholder'))]
+          .filter(Boolean)
+          .some((name) => name?.toLowerCase() === wanted),
+    );
+    if (named.length === 1 && named[0]) return named[0].el;
+
+    const exact = new Set<Element>();
+    const partial = new Set<Element>();
+    const scan = (root: Document | ShadowRoot) => {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const parent = node.parentElement;
+        const text = clean(node.nodeValue, 2_000)?.toLowerCase();
+        if (!parent || !text?.includes(wanted)) continue;
+        if (parent.closest('script,style,noscript,template') || !isVisible(parent)) continue;
+        (text === wanted ? exact : partial).add(widen(parent));
+      }
+      for (const el of root.querySelectorAll('*')) if (el.shadowRoot) scan(el.shadowRoot);
+    };
+    scan(document);
+    for (const { el } of named) exact.add(el);
+    const matches = [...(exact.size ? exact : partial)];
+    if (matches.length === 1 && matches[0]) return matches[0];
+    if (!matches.length) return fail('Nothing on the page shows that text');
+    return fail(
+      `${String(matches.length)} places on the page show that text: point at one in the screenshot, or use an element from the list`,
+    );
+  };
+
+  const resolve = (request: PageActionRequest): Element | PageActionResult => {
+    if (request.pageId && request.pageId !== pageId) {
+      return fail('The page reloaded since that capture: look at the new one');
+    }
+    if (request.ref) {
+      const el = byRef.get(request.ref)?.deref();
+      if (!el?.isConnected) {
+        return fail('That element is no longer on the page (it changed or reloaded)');
+      }
+      return el;
+    }
+    if (typeof request.x === 'number' && typeof request.y === 'number') {
+      const moved =
+        (typeof request.scrollX === 'number' && Math.abs(request.scrollX - window.scrollX) > 2) ||
+        (typeof request.scrollY === 'number' && Math.abs(request.scrollY - window.scrollY) > 2);
+      if (moved) return fail('The page scrolled since that capture: point again in the new one');
+      const el = elementAt(request.x, request.y);
+      if (!el || el.hasAttribute(NOTICE)) return fail('Nothing is at that point');
+      const target = widen(el);
+      if (target === document.documentElement || target === document.body) {
+        return fail('That point is empty page background');
+      }
+      return target;
+    }
+    const query = clean(request.targetText, PAGE_LIMITS.maxTargetTextChars);
+    if (query) return byText(query);
+    return fail('No element was named');
+  };
+
+  /** An element found by point or text joins the list, so later requests can use its ref. */
+  const pin = (el: Element) => {
+    if (kindOf(el) && el.matches(LISTED)) return;
+    if (pinned.some((weak) => weak.deref() === el)) return;
+    pinned = [...pinned, new WeakRef(el)].slice(-PAGE_LIMITS.maxPinned);
+  };
+
+  // ── Acting ────────────────────────────────────────────────────────────────
+
+  const unmark = () => {
+    if (!highlighted) return;
+    const old = highlighted.element.deref();
+    if (old) {
+      old.removeAttribute(MARK);
+      for (const [property, value, priority] of highlighted.previous) {
+        if (value) old.style.setProperty(property, value, priority);
+        else old.style.removeProperty(property);
+      }
+    }
+    highlighted = null;
+  };
+
+  /** Outlines one element (the last one acted on), restoring the previous one. */
+  const mark = (el: Element) => {
+    unmark();
+    const target = el as HTMLElement;
+    highlighted = {
+      ref: refOf(el),
+      element: new WeakRef(target),
+      previous: OUTLINE.map(([property]) => [
+        property,
+        target.style.getPropertyValue(property),
+        target.style.getPropertyPriority(property),
+      ]),
+    };
+    for (const [property, value] of OUTLINE) target.style.setProperty(property, value, 'important');
+    target.setAttribute(MARK, '');
+  };
+
+  /** Tells the person at the browser what was just done on their page. */
+  const notice = (text: string) => {
+    document.querySelector(`[${NOTICE}]`)?.remove();
+    if (noticeTimer) clearTimeout(noticeTimer);
+    const host = document.createElement('div');
+    host.setAttribute(NOTICE, '');
+    const styles: [string, string][] = [
+      ['all', 'initial'],
+      ['position', 'fixed'],
+      ['top', '12px'],
+      ['right', '12px'],
+      ['z-index', '2147483647'],
+      ['max-width', '360px'],
+      ['padding', '8px 12px'],
+      ['border-radius', '8px'],
+      ['background', '#111827'],
+      ['color', '#f9fafb'],
+      ['font', '13px/1.4 system-ui, sans-serif'],
+      ['box-shadow', '0 4px 16px rgba(0, 0, 0, 0.3)'],
+      ['pointer-events', 'none'],
+    ];
+    for (const [property, value] of styles) host.style.setProperty(property, value, 'important');
+    host.textContent = `LuckyPlans · ${text}`;
+    document.documentElement.append(host);
+    noticeTimer = setTimeout(() => {
+      host.remove();
+    }, 4_000);
+  };
+
+  const scrollTo = (el: Element) => {
+    el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+  };
+
+  /** Why a person could not act on this element either, or null. */
+  const blocked = (el: Element, request: PageActionRequest): string | null => {
+    if (!isVisible(el)) return 'That element is hidden on the page';
+    if (isDisabled(el)) return `${describe(el)} is disabled on the page`;
+    if (request.expect) {
+      const now = labelOf(el, kindOf(el) ?? 'other') ?? clean(el.getAttribute('placeholder')) ?? '';
+      if (now !== clean(request.expect)) {
+        return `That element now reads “${now}”, not “${clean(request.expect) ?? ''}”: look at the new capture`;
+      }
+    }
+    scrollTo(el);
+    const rect = el.getBoundingClientRect();
+    const top = elementAt(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    // Something on top of it (a dialog, a banner): a click would not reach it.
+    if (top && !el.contains(top) && !top.contains(el)) {
+      return `Something else covers ${describe(el)} on the page`;
+    }
+    return null;
+  };
+
+  const click = (el: Element): PageActionResult => {
+    const rect = el.getBoundingClientRect();
+    const at = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX: rect.x + rect.width / 2,
+      clientY: rect.y + rect.height / 2,
+      button: 0,
+    };
+    const pointer = { ...at, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    // The whole press, as components that listen for pointer or mouse events expect.
+    el.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1 }));
+    el.dispatchEvent(new MouseEvent('mousedown', { ...at, buttons: 1 }));
+    (el as HTMLElement).focus({ preventScroll: true });
+    el.dispatchEvent(new PointerEvent('pointerup', pointer));
+    el.dispatchEvent(new MouseEvent('mouseup', at));
+    if (typeof (el as HTMLElement).click === 'function') (el as HTMLElement).click();
+    else el.dispatchEvent(new MouseEvent('click', at));
+    return { ok: true, message: `Clicked ${describe(el)}`, ref: refOf(el) };
+  };
+
+  /** Why nothing may be typed here, or null. */
+  const untypeable = (el: Element): string | null => {
+    const tag = el.tagName.toLowerCase();
+    const editable = (el as HTMLElement).isContentEditable || el.getAttribute('role') === 'textbox';
+    if (tag === 'input') {
+      const type = (el as HTMLInputElement).type;
+      if (type === 'password') return 'Passwords are never typed for you: type it yourself';
+      if (!TYPEABLE_INPUTS.includes(type)) return `Nothing can be typed into a ${type} input`;
+    } else if (tag !== 'textarea' && !editable) {
+      return `${describe(el)} is not a field that takes text`;
+    }
+    if ((el as HTMLInputElement).readOnly) return `${describe(el)} is read-only`;
+    const names = [
+      el.getAttribute('name'),
+      el.id,
+      el.getAttribute('placeholder'),
+      labelOf(el, 'input'),
+    ].join(' ');
+    if (
+      SECRET_AUTOCOMPLETE.test(el.getAttribute('autocomplete') ?? '') ||
+      SECRET_NAME.test(names)
+    ) {
+      return `${describe(el)} looks like a field for a secret (password, card, code, key): type it yourself`;
+    }
+    return null;
+  };
+
+  const type = (el: Element, value: string): PageActionResult => {
+    const refusal = untypeable(el);
+    if (refusal) return fail(refusal);
+    if (value.length > PAGE_LIMITS.maxTypeChars) {
+      return fail(`At most ${String(PAGE_LIMITS.maxTypeChars)} characters can be typed at once`);
+    }
+    if (looksLikeSecret(value)) {
+      return fail(
+        'That text looks like a private key or a recovery phrase: it is never typed for you',
+      );
+    }
+    const field = el as HTMLInputElement;
+    const isField = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+    field.focus({ preventScroll: true });
+    if (isField) field.select();
+    else getSelection()?.selectAllChildren(el);
+
+    // insertText goes through the editor, so the page hears it like typing and can undo it.
+    // execCommand is deprecated without a replacement for this; the fallback below covers its absence.
+    const editor = (): boolean => {
+      try {
+        /* eslint-disable @typescript-eslint/no-deprecated */
+        return value
+          ? document.execCommand('insertText', false, value)
+          : document.execCommand('delete', false);
+        /* eslint-enable @typescript-eslint/no-deprecated */
+      } catch {
+        return false;
+      }
+    };
+    const typed = editor();
+    if (isField && (!typed || field.value !== value)) {
+      // Inputs the editor does not serve (date, number): set the value the way frameworks watch for.
+      const proto =
+        el.tagName === 'INPUT' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- called on the field below
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(field, value);
+      else field.value = value;
+      field.dispatchEvent(
+        new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText', data: value }),
+      );
+      if (field.value !== value) return fail(`${describe(el)} did not take that text`);
+    } else if (!isField && !typed) {
+      return fail(`${describe(el)} did not take that text`);
+    }
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+    return {
+      ok: true,
+      message: value
+        ? `Typed ${String(value.length)} characters into ${describe(el)}`
+        : `Cleared ${describe(el)}`,
+      ref: refOf(el),
+    };
+  };
+
+  const select = (el: Element, value: string): PageActionResult => {
+    if (!(el instanceof HTMLSelectElement)) {
+      return fail(`${describe(el)} is not a select list: click it, then click the option`);
+    }
+    const wanted = clean(value)?.toLowerCase() ?? '';
+    const options = [...el.options].filter((o) => !o.disabled);
+    const option =
+      options.find((o) => clean(o.textContent)?.toLowerCase() === wanted) ??
+      options.find((o) => o.value.toLowerCase() === wanted);
+    if (!option) {
+      const names = options
+        .slice(0, 8)
+        .map((o) => `“${clean(o.textContent, 40) ?? o.value}”`)
+        .join(', ');
+      return fail(`${describe(el)} has no option “${value}”. It has: ${names}`);
+    }
+    option.selected = true;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return {
+      ok: true,
+      message: `Selected “${clean(option.textContent, 60) ?? option.value}” in ${describe(el)}`,
+      ref: refOf(el),
+    };
+  };
+
+  const press = (el: Element, key: string): PageActionResult => {
+    if (!(PRESS_KEYS as readonly string[]).includes(key)) {
+      return fail(`Only these keys can be pressed: ${PRESS_KEYS.join(', ')}`);
+    }
+    (el as HTMLElement).focus({ preventScroll: true });
+    const init = { key, code: key, bubbles: true, cancelable: true, composed: true };
+    const went = el.dispatchEvent(new KeyboardEvent('keydown', init));
+    // A scripted key does not trigger the browser's own action: do what Enter does.
+    if (went && key === 'Enter') {
+      const form = (el as HTMLInputElement).form;
+      if (el.tagName === 'INPUT' && form) form.requestSubmit();
+      else if (kindOf(el) === 'button' || kindOf(el) === 'link') (el as HTMLElement).click();
+    }
+    el.dispatchEvent(new KeyboardEvent('keyup', init));
+    return { ok: true, message: `Pressed ${key} on ${describe(el)}`, ref: refOf(el) };
+  };
+
+  const scroll = (move: string): PageActionResult => {
+    if (!(SCROLL_MOVES as readonly string[]).includes(move)) {
+      return fail(`Scroll is one of: ${SCROLL_MOVES.join(', ')}`);
+    }
+    // The page itself, or (apps that scroll inside a panel) the largest scrolling box on screen.
+    let box: Element | null = document.scrollingElement;
+    if (!box || box.scrollHeight <= box.clientHeight + 1) {
+      let area = 0;
+      for (const el of document.querySelectorAll('*')) {
+        if (el.scrollHeight <= el.clientHeight + 1) continue;
+        if (!/(auto|scroll)/.test(getComputedStyle(el).overflowY) || !isVisible(el)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width * rect.height > area) {
+          area = rect.width * rect.height;
+          box = el;
+        }
+      }
+    }
+    if (!box) return fail('This page does not scroll');
+    const before = box.scrollTop;
+    const page = box.clientHeight * 0.85;
+    const top =
+      move === 'top'
+        ? 0
+        : move === 'bottom'
+          ? box.scrollHeight
+          : before + (move === 'down' ? page : -page);
+    box.scrollTo({ top, behavior: 'instant' });
+    const moved = Math.abs(box.scrollTop - before) > 1;
+    return {
+      ok: true,
+      message: moved
+        ? `Scrolled ${move}`
+        : `Already at the ${move === 'down' || move === 'bottom' ? 'bottom' : 'top'}`,
+      ref: null,
+    };
+  };
+
+  function act(request: PageActionRequest): PageActionResult {
+    const action = request.action;
+    if (action === 'clear-highlight') {
+      unmark();
+      return { ok: true, message: null, ref: null };
+    }
+    if (action === 'scroll') {
+      if (request.pageId && request.pageId !== pageId) {
+        return fail('The page reloaded since that capture: look at the new one');
+      }
+      return scroll(request.value ?? '');
+    }
+    const control = (CONTROL_ACTIONS as readonly string[]).includes(action);
+    if (!control && action !== 'highlight') return fail(`Unknown action “${action}”`);
+    if (control && !request.control) {
+      return fail('Page control is off: the person at this browser turns it on in the extension');
+    }
+
+    const found = resolve(request);
+    if (!(found instanceof Element)) return found;
+    const el = found;
+    pin(el);
+
+    if (action === 'highlight') {
+      if (!isVisible(el)) return fail('That element is hidden on the page');
+      mark(el);
+      scrollTo(el);
+      return { ok: true, message: `Outlined ${describe(el)}`, ref: refOf(el) };
+    }
+
+    const value = request.value ?? '';
+    // What may never be typed is refused first, whatever the page looks like.
+    const secret = action === 'type' ? untypeable(el) : null;
+    if (secret) return fail(secret);
+    const refusal = blocked(el, request);
+    if (refusal) return fail(refusal);
+    const result =
+      action === 'click'
+        ? click(el)
+        : action === 'type'
+          ? type(el, value)
+          : action === 'select'
+            ? select(el, value)
+            : press(el, value);
+    if (result.ok) {
+      // The outline shows, in the next screenshot, what was acted on.
+      if (el.isConnected) mark(el);
+      if (result.message) notice(result.message);
+    }
+    return result;
+  }
+
+  return { version: PAGE_AGENT_VERSION, extract, act };
+}
+
+/** Puts the agent on the page's isolated-world global, once per document and version. */
+export function installPageAgent(): PageAgent {
+  const scope = globalThis as { __luckyplansAgent?: PageAgent };
+  if (scope.__luckyplansAgent?.version !== PAGE_AGENT_VERSION) {
+    scope.__luckyplansAgent = createPageAgent();
+  }
+  return scope.__luckyplansAgent;
+}
+
+/**
+ * Runs inside the page (scripting.executeScript sends only this function's
+ * source): must be self-contained. Calls the agent the unlisted script put there.
+ */
+export function callPageAgent(method: 'extract' | 'act', argument: unknown): unknown {
+  const agent = (globalThis as { __luckyplansAgent?: Record<string, (a: unknown) => unknown> })
+    .__luckyplansAgent;
+  if (!agent) throw new Error('The page agent is not installed');
+  if (method === 'extract') return agent.extract?.(undefined);
+  return agent.act?.(argument);
+}

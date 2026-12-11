@@ -79,7 +79,7 @@ describe('browser share commands', () => {
       .fn()
       .mockResolvedValue(Response.json({ data: { pendingBrowserShareCommands: [command] } }));
     await expect(
-      pendingBrowserShareCommands('https://api.example.com', 'jwt', fetchImpl),
+      pendingBrowserShareCommands('https://api.example.com', 'jwt', 'control', fetchImpl),
     ).resolves.toEqual([command]);
     const [, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
     expect(new Headers(init.headers).get('authorization')).toBe('Bearer jwt');
@@ -108,7 +108,9 @@ describe('browser share commands', () => {
     ).toBe(true);
     expect(isUnknownToServer('Cannot query field "id" on type "BrowserShareCommand".')).toBe(true);
     expect(isUnknownToServer('Unauthorized')).toBe(false);
-    expect(browserShareCommandsSubscription()).toContain('id type tabId ref issuedAt');
-    expect(browserShareCommandsSubscription(true)).not.toMatch(/\bid\b|\bref\b/);
+    expect(browserShareCommandsSubscription()).toContain('targetText value pageId');
+    expect(browserShareCommandsSubscription('elements')).toContain('id type tabId ref issuedAt');
+    expect(browserShareCommandsSubscription('elements')).not.toContain('pageId');
+    expect(browserShareCommandsSubscription('legacy')).not.toMatch(/\bid\b|\bref\b/);
   });
 });

@@ -10,10 +10,14 @@ import {
   isLuckyPlansApp,
   pickSharedTab,
   restrictedReason,
+  ActionBudget,
+  actionRequest,
+  forServer,
+  isControlCommand,
+  isFreshCommand,
   SeenCommands,
   stopPublish,
   toTabInputs,
-  withoutElements,
   type TabLike,
 } from './page-share';
 
@@ -136,6 +140,7 @@ describe('buildPublish', () => {
   it('sends the snapshot the first time and omits it while unchanged', () => {
     const first = buildPublish({ ...base, snapshot, lastSent: null });
     expect(first.input).toEqual({
+      controlAllowed: false,
       sharing: true,
       extensionVersion: '0.3.1',
       sharedTabId: 3,
@@ -273,10 +278,30 @@ describe('page elements in a publish', () => {
     expect(publish(outlined, first.sent).input.snapshot).toBeDefined();
   });
 
-  it('drops the element fields for a server that does not know them', () => {
-    const { input } = publish(snapshot, null);
-    const old = withoutElements(input);
-    expect(old.snapshot).toEqual({
+  it('gives an older server only the fields it knows', () => {
+    const full = publish(
+      {
+        ...snapshot,
+        pageId: 'p1',
+        scrollX: 0,
+        scrollY: 40,
+        elements: [
+          { ...element, disabled: false },
+          { ...element, ref: 'e2', kind: 'other' },
+        ],
+      },
+      null,
+    ).input;
+    full.controlAllowed = true;
+    expect(forServer(full, 'control')).toBe(full);
+    // A server with page elements but no page control (extension 0.5's server).
+    const mid = forServer(full, 'elements');
+    expect(mid.controlAllowed).toBeUndefined();
+    expect(mid.snapshot).not.toHaveProperty('pageId');
+    expect(mid.snapshot).not.toHaveProperty('scrollY');
+    expect(mid.snapshot?.elements).toEqual([element]);
+    // A server before page elements.
+    expect(forServer(full, 'legacy').snapshot).toEqual({
       tabId: 1,
       url: 'https://example.com/',
       title: 'T',
@@ -286,7 +311,17 @@ describe('page elements in a publish', () => {
       viewportWidth: 800,
       viewportHeight: 600,
     });
-    expect(withoutElements(stopPublish('1.0.0'))).toEqual(stopPublish('1.0.0'));
+    expect(forServer(stopPublish('1.0.0'), 'legacy')).toEqual(stopPublish('1.0.0'));
+  });
+
+  it('sends the capture again when the page scrolled or reloaded', () => {
+    const first = publish({ ...snapshot, pageId: 'p1', scrollY: 0 }, null);
+    expect(
+      publish({ ...snapshot, pageId: 'p1', scrollY: 300 }, first.sent).input.snapshot,
+    ).toBeDefined();
+    expect(
+      publish({ ...snapshot, pageId: 'p2', scrollY: 0 }, first.sent).input.snapshot,
+    ).toBeDefined();
   });
 });
 
@@ -300,5 +335,66 @@ describe('SeenCommands', () => {
     expect(seen.first('b')).toBe(true);
     expect(seen.first('c')).toBe(true); // 'a' falls out of the window
     expect(seen.first('b')).toBe(false);
+  });
+});
+
+describe('page control commands', () => {
+  it('remembers command ids across a worker restart', () => {
+    const before = new SeenCommands();
+    expect(before.first('a')).toBe(true);
+    const after = new SeenCommands();
+    after.remember(before.list());
+    expect(after.first('a')).toBe(false);
+    expect(after.first('b')).toBe(true);
+  });
+
+  it('knows which commands change the page', () => {
+    expect(['click', 'type', 'select', 'press'].every(isControlCommand)).toBe(true);
+    expect(
+      ['highlight', 'clear-highlight', 'scroll', 'share-tab', 'pause'].some(isControlCommand),
+    ).toBe(false);
+  });
+
+  it('does not run a command made more than a minute ago', () => {
+    const now = Date.parse('2026-12-12T10:00:00Z');
+    expect(isFreshCommand({ issuedAt: '2026-12-12T09:59:30Z' }, now)).toBe(true);
+    expect(isFreshCommand({ issuedAt: '2026-12-12T09:58:00Z' }, now)).toBe(false);
+  });
+
+  it('allows a limited number of actions a minute', () => {
+    const budget = new ActionBudget(2, 60_000);
+    expect(budget.take(0)).toBe(true);
+    expect(budget.take(1_000)).toBe(true);
+    expect(budget.take(2_000)).toBe(false);
+    expect(budget.take(61_000)).toBe(true);
+  });
+
+  it('asks the page agent for exactly what the command names', () => {
+    const request = actionRequest(
+      {
+        id: 'c1',
+        type: 'type',
+        tabId: null,
+        ref: 'e3',
+        value: 'ann@example.com',
+        pageId: 'p1',
+        expect: 'Email',
+        issuedAt: 'now',
+      },
+      true,
+    );
+    expect(request).toEqual({
+      action: 'type',
+      control: true,
+      pageId: 'p1',
+      ref: 'e3',
+      x: null,
+      y: null,
+      targetText: null,
+      scrollX: null,
+      scrollY: null,
+      value: 'ann@example.com',
+      expect: 'Email',
+    });
   });
 });
