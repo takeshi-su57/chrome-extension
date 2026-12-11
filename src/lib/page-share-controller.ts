@@ -2,19 +2,40 @@ import { createClient, type Client } from 'graphql-ws';
 import { browser, type Browser } from 'wxt/browser';
 
 import {
+  appendBrowserRecordingEvents,
   browserShareCommandsSubscription,
   graphqlWsUrl,
+  isRecordingClosed,
   isUnknownToServer,
   pendingBrowserShareCommands,
   publishBrowserShare,
   reportBrowserShareCommand,
   SERVER_LEVELS,
+  startBrowserRecording,
+  stopBrowserRecording,
+  type BrowserRecordingEventInput,
   type BrowserShareCommand,
   type BrowserSnapshotInput,
   type PublishBrowserShareInput,
   type ServerLevel,
 } from './api';
-import { callPageAgent, type PageActionResult, type PageExtract } from './page-agent';
+import {
+  callPageAgent,
+  looksLikeSecret,
+  type PageActionResult,
+  type PageExtract,
+} from './page-agent';
+import {
+  cleanTitle,
+  fromPage,
+  isFromSharedTab,
+  isRecordedEvent,
+  navigation,
+  note,
+  PAGE_RECORDING,
+  RecordingQueue,
+  type SenderLike,
+} from './page-recording';
 import {
   ActionBudget,
   actionRequest,
@@ -36,9 +57,11 @@ import {
   ALL_SITES,
   pageControlItem,
   pageControlLogItem,
+  pageRecordingItem,
   pageShareStatusItem,
   pageSharingItem,
   seenCommandsItem,
+  type PageRecordingState,
   type PageShareStatus,
 } from './page-share-state';
 import { sessionFor, type Session } from './session';
@@ -61,6 +84,13 @@ import { serverUrlItem } from './settings';
  * pings every 15 s) keeps the worker alive while sharing (Chrome 116+);
  * if Chrome restarts the worker anyway, background.ts starts this again
  * from the stored switch.
+ *
+ * Recording (the side panel's "Record" button, only while sharing): the page
+ * agent reports what the person does on the shared tab, this class adds the
+ * addresses that tab opens and the person's notes, and sends them to the
+ * server in order. Events are sent before the next capture is, so the server
+ * can keep, with each event, the page as the person saw it. Only events from
+ * the top frame of the shared tab are taken.
  */
 export class PageShareController {
   private running = false;
@@ -82,6 +112,12 @@ export class PageShareController {
   /** What this server knows; steps down when it refuses a newer field or operation. */
   private level: ServerLevel = 'control';
   private readonly version = browser.runtime.getManifest().version;
+  /** Recorded events not sent yet (memory only: a worker restart loses the last moments). */
+  private readonly recorded = new RecordingQueue();
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushing: Promise<void> = Promise.resolve();
+  /** The last tab and address recorded as opened: each is recorded once. */
+  private lastLocation: string | null = null;
 
   start() {
     if (this.running) return;
@@ -99,6 +135,8 @@ export class PageShareController {
 
   async stop() {
     if (!this.running) return;
+    // Recording never outlives sharing; it ends while the session still works.
+    await this.stopRecording();
     this.running = false;
     if (this.timer) clearInterval(this.timer);
     if (this.debounce) clearTimeout(this.debounce);
@@ -121,6 +159,20 @@ export class PageShareController {
   /** A tab or window changed: capture soon (coalesced). */
   onBrowserEvent() {
     if (this.running) this.schedule(PAGE_SHARE.debounceMs);
+  }
+
+  /**
+   * The shared tab is loading something or changed its address: while
+   * recording, the address is recorded and the recorder is put in the new
+   * document at once (the next capture may be seconds away).
+   */
+  onTabUpdated(tabId: number, change: { url?: string }, tab: { url?: string; title?: string }) {
+    if (!this.running || tabId !== this.sharedTabId) return;
+    void (async () => {
+      if (!(await pageRecordingItem.getValue())) return;
+      if (change.url) this.recordLocation(tabId, tab);
+      await this.callAgent(tabId, 'record', null, { immediately: true }).catch(() => undefined);
+    })();
   }
 
   /** Sign-in or server changed: reconnect the command channel at the next tick. */
@@ -192,6 +244,12 @@ export class PageShareController {
       : sharedId === undefined
         ? 'Switch to the tab you want to share, or pick one in the LuckyPlans Extension zone'
         : restrictedReason(shared?.url || shared?.pendingUrl);
+    if (shared && sharedId !== undefined && (await pageRecordingItem.getValue())) {
+      // Recorded from here: where the person is (also after switching to another tab).
+      this.recordLocation(sharedId, shared);
+    }
+    // What the person did so far reaches the server before the page as it is now.
+    await this.flushRecorded();
     let snapshot: BrowserSnapshotInput | null = null;
     // A shared tab behind another tab cannot be screenshotted: the server keeps its last capture.
     if (!problem && shared && sharedId !== undefined && choice.visible) {
@@ -275,13 +333,29 @@ export class PageShareController {
     }
   }
 
-  /** Puts the page agent in the tab (idempotent) and calls it. */
-  private async callAgent<T>(tabId: number, method: 'extract' | 'act', argument: unknown) {
-    await browser.scripting.executeScript({ target: { tabId }, files: ['/page-agent.js'] });
+  /**
+   * Puts the page agent in the tab (idempotent) and calls it. Every call
+   * tells the agent whether the person is recording (`recording` overrides
+   * what the stored state says). `immediately`: do not wait for the document
+   * to finish loading.
+   */
+  private async callAgent<T>(
+    tabId: number,
+    method: 'extract' | 'act' | 'record',
+    argument: unknown,
+    { immediately = false, recording }: { immediately?: boolean; recording?: boolean } = {},
+  ) {
+    const record = recording ?? (this.running && Boolean(await pageRecordingItem.getValue()));
+    await browser.scripting.executeScript({
+      target: { tabId },
+      files: ['/page-agent.js'],
+      injectImmediately: immediately,
+    });
     const [frame] = await browser.scripting.executeScript({
       target: { tabId },
       func: callPageAgent,
-      args: [method, argument ?? null],
+      args: [method, argument ?? null, record],
+      injectImmediately: immediately,
     });
     const result: unknown = frame?.result;
     return (result ?? null) as T | null;
@@ -481,6 +555,173 @@ export class PageShareController {
         ...entries,
       ].slice(0, PAGE_CONTROL.logEntries),
     );
+  }
+
+  // ── Recording ─────────────────────────────────────────────────────────────
+
+  /** Starts a recording of what the person does on the shared tab. Throws with a message fit to show. */
+  async startRecording(title: string) {
+    if (!this.running) throw new Error('Turn on "Share pages" first');
+    const session = await this.session();
+    if (!session) throw new Error('Sign in first');
+    await this.stopRecording();
+    let started;
+    try {
+      started = await startBrowserRecording(session.serverUrl, session.accessToken, {
+        title: cleanTitle(title) || null,
+        extensionVersion: this.version,
+      });
+    } catch (err) {
+      const text = message(err);
+      throw new Error(
+        isUnknownToServer(text) ? 'This server cannot record yet: it needs an update' : text,
+        { cause: err },
+      );
+    }
+    this.recorded.clear();
+    this.lastLocation = null;
+    await pageRecordingItem.setValue({
+      id: started.id,
+      title: started.title,
+      startedAt: started.startedAt,
+      sent: 0,
+      waiting: 0,
+      error: null,
+    });
+    const tabId = this.sharedTabId;
+    if (tabId !== null) {
+      const tab = await browser.tabs.get(tabId).catch(() => null);
+      if (tab) this.recordLocation(tabId, tab);
+      await this.callAgent(tabId, 'record', null, { immediately: true }).catch(() => undefined);
+    }
+  }
+
+  /** Ends the recording: what is still waiting is sent, then the server closes it. */
+  async stopRecording() {
+    const state = await pageRecordingItem.getValue();
+    if (!state) return;
+    if (this.sharedTabId !== null) {
+      // Turning the recorder off makes it report text typed and not yet reported.
+      await this.callAgent(this.sharedTabId, 'record', null, {
+        immediately: true,
+        recording: false,
+      }).catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    await this.flushRecorded();
+    const session = await this.session();
+    if (session)
+      await stopBrowserRecording(session.serverUrl, session.accessToken, state.id).catch(
+        () => undefined,
+      );
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = null;
+    this.recorded.clear();
+    this.lastLocation = null;
+    await pageRecordingItem.setValue(null);
+  }
+
+  /** A note the person writes about what they are doing. Throws with a message fit to show. */
+  async addRecordingNote(text: string) {
+    if (!(await pageRecordingItem.getValue())) throw new Error('Start recording first');
+    const status = await pageShareStatusItem.getValue();
+    const event = note(text, { url: status?.sharedUrl, title: status?.sharedTitle }, new Date());
+    if (!event) throw new Error('Write the note first');
+    if (looksLikeSecret(event.value ?? ''))
+      throw new Error('That looks like a key or a recovery phrase: it is not kept');
+    await this.enqueue(event);
+  }
+
+  /**
+   * The page agent reports something the person did. Answers false when this
+   * tab is not being recorded, which turns that page's recorder off.
+   */
+  async onRecorded(event: unknown, sender: SenderLike): Promise<boolean> {
+    if (!this.running || !(await pageRecordingItem.getValue())) return false;
+    // A worker that just restarted does not know the shared tab yet: nothing is taken, the page keeps listening.
+    if (this.sharedTabId === null) return true;
+    if (!isFromSharedTab(sender, browser.runtime.id, this.sharedTabId)) return false;
+    if (!isRecordedEvent(event)) return true;
+    await this.enqueue(fromPage(event, sender.tab ?? {}));
+    // The page probably changed: capture it soon (the events are sent first).
+    this.schedule(600);
+    return true;
+  }
+
+  /** The shared tab is at this address: recorded once per tab and address. */
+  private recordLocation(
+    tabId: number,
+    tab: { url?: string; pendingUrl?: string; title?: string },
+  ) {
+    const url = tab.url || tab.pendingUrl;
+    const location = `${String(tabId)}|${url ?? ''}`;
+    if (location === this.lastLocation) return;
+    const event = navigation({ url, title: tab.title }, new Date());
+    if (!event) return;
+    this.lastLocation = location;
+    void this.enqueue(event);
+  }
+
+  private async enqueue(event: BrowserRecordingEventInput) {
+    this.recorded.push(event);
+    await this.patchRecording({ waiting: this.recorded.size });
+    this.scheduleFlush(PAGE_RECORDING.flushMs);
+  }
+
+  private scheduleFlush(delayMs: number) {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      void this.flushRecorded();
+    }, delayMs);
+  }
+
+  /** Sends what is waiting, one batch after another; flushes never overlap. */
+  private flushRecorded(): Promise<void> {
+    this.flushing = this.flushing.then(() => this.sendRecorded()).catch(() => undefined);
+    return this.flushing;
+  }
+
+  private async sendRecorded() {
+    for (;;) {
+      const state = await pageRecordingItem.getValue();
+      const batch = this.recorded.batch();
+      if (!state || !batch.length) return;
+      const session = await this.session();
+      if (!session) {
+        await this.patchRecording({ error: 'Sign in to keep recording' });
+        return;
+      }
+      try {
+        await appendBrowserRecordingEvents(session.serverUrl, session.accessToken, {
+          recordingId: state.id,
+          events: batch,
+        });
+      } catch (err) {
+        const text = message(err);
+        if (isRecordingClosed(text)) {
+          // The server will take no more for this recording: it ends here too.
+          this.recorded.clear();
+          await pageRecordingItem.setValue(null);
+          await this.setStatus({ error: `Recording stopped: ${text}` });
+          return;
+        }
+        await this.patchRecording({ error: `Not sent yet: ${text}` });
+        this.scheduleFlush(PAGE_RECORDING.retryMs);
+        return;
+      }
+      this.recorded.done(batch);
+      await this.patchRecording({
+        sent: state.sent + batch.length,
+        waiting: this.recorded.size,
+        error: null,
+      });
+    }
+  }
+
+  private async patchRecording(patch: Partial<PageRecordingState>) {
+    const state = await pageRecordingItem.getValue();
+    if (state) await pageRecordingItem.setValue({ ...state, ...patch });
   }
 
   private async session(): Promise<Session | null> {

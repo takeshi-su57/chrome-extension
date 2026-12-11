@@ -2,9 +2,10 @@ import { browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
 
 import { signInWithPassword } from '@/lib/api';
-import { onMessage } from '@/lib/messaging';
+import { onMessage, type ActionResponse } from '@/lib/messaging';
 import { PageShareController } from '@/lib/page-share-controller';
-import { pageControlItem, pageSharingItem } from '@/lib/page-share-state';
+import { isRecordedMessage } from '@/lib/page-recording';
+import { pageControlItem, pageRecordingItem, pageSharingItem } from '@/lib/page-share-state';
 import { pingServer } from '@/lib/ping';
 import { hasNewerBuildOnDisk } from '@/lib/self-update';
 import {
@@ -57,6 +58,8 @@ export default defineBackground(() => {
   const pageShare = new PageShareController();
   void pageSharingItem.getValue().then((on) => {
     if (on) pageShare.start();
+    // A recording exists only inside sharing.
+    else void pageRecordingItem.setValue(null);
   });
   pageSharingItem.watch((on) => {
     if (on) pageShare.start();
@@ -67,8 +70,21 @@ export default defineBackground(() => {
   };
   browser.tabs.onActivated.addListener(onTabsChanged);
   browser.tabs.onRemoved.addListener(onTabsChanged);
-  browser.tabs.onUpdated.addListener((_tabId, change) => {
+  browser.tabs.onUpdated.addListener((tabId, change, tab) => {
     if (change.status === 'complete' || change.title !== undefined) onTabsChanged();
+    pageShare.onTabUpdated(tabId, change, tab);
+  });
+
+  // What the person did on the shared page, from the page agent while they
+  // record (SECURITY.md, "Recording"). The controller takes it only from the
+  // top frame of the shared tab; its answer `false` turns that page's
+  // recorder off. Everything else goes through the typed messages below.
+  browser.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+    if (!isRecordedMessage(message)) return;
+    void pageShare.onRecorded(message.event, sender).then(sendResponse, () => {
+      sendResponse(true);
+    });
+    return true;
   });
   browser.windows.onFocusChanged.addListener(onTabsChanged);
   // The server shows whether control is allowed: tell it at once.
@@ -122,6 +138,10 @@ export default defineBackground(() => {
     await pageSharingItem.setValue(false);
     await sessionItem.setValue(null);
   });
+
+  onMessage('startRecording', ({ data }) => answered(pageShare.startRecording(data.title)));
+  onMessage('stopRecording', () => answered(pageShare.stopRecording()));
+  onMessage('addRecordingNote', ({ data }) => answered(pageShare.addRecordingNote(data.text)));
 
   onMessage('getUpdateInfo', async (): Promise<UpdateInfo> => {
     const current = browser.runtime.getManifest().version;
@@ -231,6 +251,16 @@ async function updateThroughChrome(): Promise<UpdateNowResult> {
         ok: false,
         message: 'Chrome is limiting update checks; try again in a few minutes.',
       };
+  }
+}
+
+/** The outcome of something the side panel asked for, with a message fit to show. */
+async function answered(work: Promise<unknown>): Promise<ActionResponse> {
+  try {
+    await work;
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: errorText(err) };
   }
 }
 

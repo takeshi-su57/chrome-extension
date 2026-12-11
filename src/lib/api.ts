@@ -274,3 +274,117 @@ export async function reportBrowserShareCommand(
 ): Promise<void> {
   await graphqlCall(serverUrl, accessToken, REPORT_BROWSER_SHARE_COMMAND, { input }, fetchImpl);
 }
+
+// ── Browser recording (be modules/browser-recording) ────────────────────────
+
+/** The element a recorded event was about (page-agent.ts RecordedTarget). */
+export interface BrowserRecordingTargetInput {
+  ref?: string | null;
+  kind: string;
+  type?: string | null;
+  tag?: string | null;
+  role?: string | null;
+  name?: string | null;
+  label?: string | null;
+  placeholder?: string | null;
+  text?: string | null;
+  href?: string | null;
+  formLabel?: string | null;
+  context?: string | null;
+  ordinal?: number | null;
+  matches?: number | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserRecordingEventInput {
+  /** This extension's id for the event: the server stores it once. */
+  key: string;
+  /** click, type, select, press, submit, navigate or note. */
+  kind: string;
+  at: string;
+  url?: string | null;
+  title?: string | null;
+  pageId?: string | null;
+  target?: BrowserRecordingTargetInput | null;
+  value?: string | null;
+  redacted?: boolean | null;
+}
+
+export interface BrowserRecordingStarted {
+  id: string;
+  title: string;
+  startedAt: string;
+}
+
+const START_BROWSER_RECORDING = /* GraphQL */ `
+  mutation StartBrowserRecording($input: StartBrowserRecordingInput!) {
+    startBrowserRecording(input: $input) {
+      id
+      title
+      startedAt
+    }
+  }
+`;
+
+/** Starts a recording of what the person does on the shared page. */
+export async function startBrowserRecording(
+  serverUrl: string,
+  accessToken: string,
+  input: { title?: string | null; extensionVersion?: string | null },
+  fetchImpl: typeof fetch = fetch,
+): Promise<BrowserRecordingStarted> {
+  const data = await graphqlCall<{ startBrowserRecording: BrowserRecordingStarted }>(
+    serverUrl,
+    accessToken,
+    START_BROWSER_RECORDING,
+    { input },
+    fetchImpl,
+  );
+  return data.startBrowserRecording;
+}
+
+const APPEND_BROWSER_RECORDING_EVENTS = /* GraphQL */ `
+  mutation AppendBrowserRecordingEvents($input: AppendBrowserRecordingEventsInput!) {
+    appendBrowserRecordingEvents(input: $input)
+  }
+`;
+
+/** Sends recorded events, in order. Sending the same ones again is harmless. */
+export async function appendBrowserRecordingEvents(
+  serverUrl: string,
+  accessToken: string,
+  input: { recordingId: string; events: BrowserRecordingEventInput[] },
+  fetchImpl: typeof fetch = fetch,
+): Promise<number> {
+  const data = await graphqlCall<{ appendBrowserRecordingEvents: number }>(
+    serverUrl,
+    accessToken,
+    APPEND_BROWSER_RECORDING_EVENTS,
+    { input },
+    fetchImpl,
+  );
+  return data.appendBrowserRecordingEvents;
+}
+
+const STOP_BROWSER_RECORDING = /* GraphQL */ `
+  mutation StopBrowserRecording($id: String!) {
+    stopBrowserRecording(id: $id)
+  }
+`;
+
+export async function stopBrowserRecording(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  await graphqlCall(serverUrl, accessToken, STOP_BROWSER_RECORDING, { id }, fetchImpl);
+}
+
+/** The server closed the recording (or never had it): sending more is pointless. */
+export function isRecordingClosed(message: string): boolean {
+  return /recording is closed|No such recording|at most \d+ events: stop/.test(message);
+}

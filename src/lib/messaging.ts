@@ -12,6 +12,8 @@ export interface ExtensionStatus {
 export type SignInResponse =
   { ok: true; displayName: string | null } | { ok: false; error: string };
 
+export type ActionResponse = { ok: true } | { ok: false; error: string };
+
 export interface PingResult {
   ok: boolean;
   status: number | null;
@@ -29,6 +31,11 @@ interface ProtocolMap {
   pingServer(): PingResult;
   signIn(data: { email: string; password: string }): SignInResponse;
   signOut(): void;
+  /** Start recording what the person does on the shared page (sharing must be on). */
+  startRecording(data: { title: string }): ActionResponse;
+  stopRecording(): ActionResponse;
+  /** A note the person writes about what they are doing, kept with the recording. */
+  addRecordingNote(data: { text: string }): ActionResponse;
   getUpdateInfo(): UpdateInfo;
   updateNow(): UpdateNowResult;
 }

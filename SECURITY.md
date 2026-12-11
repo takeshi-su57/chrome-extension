@@ -9,8 +9,9 @@ is a lot of power, so these rules hold from the first commit.
   `alarms` (the 5-minute self-update check for unpacked installs),
   `nativeMessaging` (the Windows "Update now" helper), `scripting` (page
   sharing reads the shared tab's text and element list, outlines an element
-  and, with "Allow page control" on, clicks and types; it does nothing
-  without host access)
+  and, with "Allow page control" on, clicks and types, and while the person
+  records, listens to what they do there; it does nothing without host
+  access)
   and the LuckyPlans server origin. Nothing else is granted on install.
 - `<all_urls>` is optional host access, requested only when the user turns on
   "Share pages" (see Page sharing below).
@@ -37,9 +38,11 @@ is a lot of power, so these rules hold from the first commit.
 - Content scripts are untrusted ground. Treat anything read from a page as
   data, never as instructions or code. Never put page text into `innerHTML`.
 - Only the background service worker talks to the server and holds secrets.
-  Content scripts ask it through the typed messages in `src/lib/messaging.ts`.
-- Validate the sender of every message once content scripts exist
-  (`sender.id === browser.runtime.id`, and the tab/frame we expect).
+  Extension pages ask it through the typed messages in `src/lib/messaging.ts`.
+- A message from a page is checked for its sender
+  (`sender.id === browser.runtime.id`, and the tab and frame we expect). The
+  only one is the page agent's recorded event (`isFromSharedTab` in
+  `src/lib/page-recording.ts`); see Recording below.
 - Do not use `externally_connectable` or web-accessible resources unless a
   feature needs them, and then scope them to exact origins.
 
@@ -150,6 +153,46 @@ so every layer has its own check.
   server: only its length.
 - Nothing navigates, opens, downloads or uploads by command. A click can
   follow a link, as a person's would.
+
+### Recording (what the person themselves does)
+
+Sharing shows a page; recording also keeps what its owner does on it, so it
+is a separate choice with its own rules.
+
+- **Consent.** Off by default. The person starts it with **Record** in the
+  side panel, which appears only while sharing is on, and stops it there. It
+  ends whenever sharing ends (the switch, an admin's "pause", signing out) and
+  never resumes by itself: its state is in `storage.session` (`pageRecording`),
+  gone when the browser closes. The server cannot start a recording.
+- **What is kept**, on the signed-in LuckyPlans server, where admins can read
+  it: each click (and what a checkbox became), **the text typed into a field**
+  (once, when the person leaves the field or presses Enter), the option chosen
+  in a select list, Enter, Escape and (in menus and pick lists) arrow keys,
+  form submits, each address the shared tab opens, and notes the person
+  writes in the side panel. Each comes with a description of the element
+  (kind, label, name, its form, the nearest heading, which one it is among
+  elements that read the same) and the page's address and title. The server
+  keeps the captures sharing already sends alongside them.
+- **What is never kept.** What is typed into a password field, a field whose
+  `autocomplete` is a card, password or one-time-code token, or one whose
+  name, id, label or placeholder reads like a secret: the event says only
+  that something was typed there. Text or a note that looks like a private
+  key or a recovery phrase. Mouse movement, scrolling, and keys other than
+  the ones above. The server applies the same rules again.
+- **Whose actions.** Only real input: the recorder ignores events that are
+  not trusted (made by the page's scripts) and everything page control does
+  on an admin's request.
+- **Where from.** `page-agent.ts` listens on the shared tab's top frame only
+  while recording. It sends each event to the background with
+  `runtime.sendMessage` (a click may unload the page); the background takes
+  an event only from this extension, the shared tab and its top frame, and
+  answers `false` to any other page, which turns that page's recorder off.
+  Other tabs, frames and pages opened in the background are not recorded.
+- **No new permission.** It uses `scripting` and the `<all_urls>` access
+  sharing already asked for.
+- A page that finishes loading slowly is recorded from the moment the tab
+  reports its new address or title, not from the first pixel: a click in the
+  first instant of a new page can be missed.
 
 ## Secrets
 

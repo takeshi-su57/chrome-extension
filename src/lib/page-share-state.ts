@@ -59,4 +59,26 @@ export const pageShareStatusItem = storage.defineItem<PageShareStatus | null>(
   { fallback: null },
 );
 
+/**
+ * The recording in progress, as the side panel shows it. Memory only
+ * (storage.session): it survives a worker restart, not a browser restart, so
+ * recording never resumes by itself in a new browser session.
+ */
+export interface PageRecordingState {
+  id: string;
+  title: string;
+  startedAt: string;
+  /** Events the server has. */
+  sent: number;
+  /** Events not sent yet. */
+  waiting: number;
+  /** Why the last send failed, if it did. */
+  error: string | null;
+}
+
+export const pageRecordingItem = storage.defineItem<PageRecordingState | null>(
+  'session:pageRecording',
+  { fallback: null },
+);
+
 export const ALL_SITES = { origins: ['<all_urls>'] };

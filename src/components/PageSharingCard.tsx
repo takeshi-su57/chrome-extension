@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { browser } from 'wxt/browser';
 
+import { RecordingPanel } from '@/components/RecordingPanel';
 import {
   ALL_SITES,
   pageControlItem,
@@ -135,6 +136,7 @@ export function PageSharingCard() {
           ) : null}
         </div>
       ) : null}
+      {on ? <RecordingPanel /> : null}
     </section>
   );
 }
