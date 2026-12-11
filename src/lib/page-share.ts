@@ -203,9 +203,36 @@ export function buildPublish({
     snapshot.url,
     snapshot.screenshot,
     snapshot.text,
+    JSON.stringify(snapshot.elements ?? null),
+    snapshot.highlightedRef ?? '',
   );
   if (print !== lastSent) input.snapshot = snapshot;
   return { input, sent: print };
+}
+
+/** The capture as a server before page elements takes it. */
+export function withoutElements(input: PublishBrowserShareInput): PublishBrowserShareInput {
+  if (!input.snapshot) return input;
+  const snapshot = { ...input.snapshot };
+  delete snapshot.elements;
+  delete snapshot.elementsTruncated;
+  delete snapshot.highlightedRef;
+  return { ...input, snapshot };
+}
+
+/** Command ids already acted on: a command arrives by push and by poll, and runs once. */
+export class SeenCommands {
+  private readonly ids: string[] = [];
+  constructor(private readonly max = 100) {}
+
+  /** True the first time an id is seen. A command without an id (older server) always runs. */
+  first(id: string | null | undefined): boolean {
+    if (!id) return true;
+    if (this.ids.includes(id)) return false;
+    this.ids.push(id);
+    if (this.ids.length > this.max) this.ids.shift();
+    return true;
+  }
 }
 
 /** The "stopped sharing" message: the server forgets the capture. */

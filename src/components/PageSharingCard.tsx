@@ -75,8 +75,10 @@ export function PageSharingCard() {
       {on && problem ? <p className="mt-2 text-amber-600">{problem}</p> : null}
       {message ? <p className="mt-2 text-red-500">{message}</p> : null}
       <p className="mt-2 text-neutral-500">
-        While on, the open tabs and a screenshot and the text of the current tab go to the
-        LuckyPlans server, where admins can see them.
+        While on, the open tabs and, for the current tab, a screenshot, its text and a list of its
+        forms, fields, buttons and links (never what you typed in them) go to the LuckyPlans server,
+        where admins can see them. An admin or their page assistant can switch the shared tab and
+        outline an element on your page.
       </p>
     </section>
   );

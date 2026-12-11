@@ -1,6 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { graphqlHttpUrl, graphqlWsUrl, publishBrowserShare, signInWithPassword } from './api';
+import {
+  browserShareCommandsSubscription,
+  graphqlHttpUrl,
+  graphqlWsUrl,
+  isUnknownToServer,
+  pendingBrowserShareCommands,
+  publishBrowserShare,
+  reportBrowserShareCommand,
+  signInWithPassword,
+} from './api';
 
 describe('GraphQL URLs', () => {
   it('maps https to wss and http to ws', () => {
@@ -60,5 +69,46 @@ describe('publishBrowserShare', () => {
     await expect(
       publishBrowserShare('https://api.example.com', 'jwt', { sharing: true, tabs: [] }, fetchImpl),
     ).rejects.toThrow('Forbidden');
+  });
+});
+
+describe('browser share commands', () => {
+  it('asks for the commands the server still waits on', async () => {
+    const command = { id: 'c1', type: 'highlight', tabId: null, ref: 'e4', issuedAt: 'now' };
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(Response.json({ data: { pendingBrowserShareCommands: [command] } }));
+    await expect(
+      pendingBrowserShareCommands('https://api.example.com', 'jwt', fetchImpl),
+    ).resolves.toEqual([command]);
+    const [, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(new Headers(init.headers).get('authorization')).toBe('Bearer jwt');
+  });
+
+  it('answers a command, and throws the server’s message when refused', async () => {
+    const ok = vi
+      .fn()
+      .mockResolvedValue(Response.json({ data: { reportBrowserShareCommand: true } }));
+    await reportBrowserShareCommand('https://api.example.com', 'jwt', { id: 'c1', ok: true }, ok);
+    const [, init] = ok.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toMatchObject({
+      variables: { input: { id: 'c1', ok: true } },
+    });
+    const refused = vi
+      .fn()
+      .mockResolvedValue(Response.json({ errors: [{ message: 'Unauthorized' }], data: null }));
+    await expect(
+      reportBrowserShareCommand('https://api.example.com', 'jwt', { id: 'c1', ok: true }, refused),
+    ).rejects.toThrow('Unauthorized');
+  });
+
+  it('recognises a server that is older than this extension', () => {
+    expect(
+      isUnknownToServer('Field "elements" is not defined by type "BrowserSnapshotInput".'),
+    ).toBe(true);
+    expect(isUnknownToServer('Cannot query field "id" on type "BrowserShareCommand".')).toBe(true);
+    expect(isUnknownToServer('Unauthorized')).toBe(false);
+    expect(browserShareCommandsSubscription()).toContain('id type tabId ref issuedAt');
+    expect(browserShareCommandsSubscription(true)).not.toMatch(/\bid\b|\bref\b/);
   });
 });
