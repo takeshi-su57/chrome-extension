@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { browser } from 'wxt/browser';
 
+import { RecordingPanel } from '@/components/RecordingPanel';
+import { ReplayPanel } from '@/components/ReplayPanel';
 import {
   ALL_SITES,
   pageControlItem,
@@ -108,7 +110,9 @@ export function PageSharingCard() {
             While on, an admin can click, type, pick options and press keys on the shared page. The
             page assistant can only suggest these; an admin confirms each one. Nothing is ever typed
             into password, card or code fields. Each action shows a notice on the page and is listed
-            here. Turns off when sharing stops.
+            here. A replay of one of your own recordings, started by you in the web app, also runs
+            under this switch: it opens the recording's addresses in the shared tab and repeats your
+            steps. Turns off when sharing stops.
           </p>
           {control ? (
             <p className="mt-1 text-amber-600">
@@ -135,6 +139,8 @@ export function PageSharingCard() {
           ) : null}
         </div>
       ) : null}
+      {on ? <ReplayPanel /> : null}
+      {on ? <RecordingPanel /> : null}
     </section>
   );
 }

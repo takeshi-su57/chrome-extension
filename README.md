@@ -6,7 +6,19 @@ The LuckyPlans platform in the browser. Later it will be the platform's eyes
 - show which LuckyPlans API server it talks to and whether it answers,
 - sign in with email and password (the platform's `signInWithPassword`),
 - start a live status stream: the server pushes its status every 5 seconds,
-  with a counting index, until you press Stop.
+  with a counting index, until you press Stop,
+- share the open tabs and the current page with LuckyPlans admins, and let
+  them outline, scroll and (when you allow it) click and type on it,
+- record what you do on the shared page (clicks, typed text, chosen options,
+  opened addresses, your notes), so a workflow can be learned from it,
+- replay one of your own recordings on the shared page, step by step, with
+  a check after each step (started from the web app; needs page control),
+- run a workflow one of your browser agents learned from several recordings,
+  the same way; when a step does not fit the page and you allowed it, the
+  workflow analyst suggests another element and you agree with Continue.
+
+What sharing, page control, recording and replay send, and what they never do:
+[SECURITY.md](SECURITY.md).
 
 Built with [WXT](https://wxt.dev) (Manifest V3), React 19, TypeScript and
 Tailwind CSS 4.

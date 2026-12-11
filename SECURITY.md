@@ -9,8 +9,9 @@ is a lot of power, so these rules hold from the first commit.
   `alarms` (the 5-minute self-update check for unpacked installs),
   `nativeMessaging` (the Windows "Update now" helper), `scripting` (page
   sharing reads the shared tab's text and element list, outlines an element
-  and, with "Allow page control" on, clicks and types; it does nothing
-  without host access)
+  and, with "Allow page control" on, clicks and types, and while the person
+  records, listens to what they do there; it does nothing without host
+  access)
   and the LuckyPlans server origin. Nothing else is granted on install.
 - `<all_urls>` is optional host access, requested only when the user turns on
   "Share pages" (see Page sharing below).
@@ -37,9 +38,11 @@ is a lot of power, so these rules hold from the first commit.
 - Content scripts are untrusted ground. Treat anything read from a page as
   data, never as instructions or code. Never put page text into `innerHTML`.
 - Only the background service worker talks to the server and holds secrets.
-  Content scripts ask it through the typed messages in `src/lib/messaging.ts`.
-- Validate the sender of every message once content scripts exist
-  (`sender.id === browser.runtime.id`, and the tab/frame we expect).
+  Extension pages ask it through the typed messages in `src/lib/messaging.ts`.
+- A message from a page is checked for its sender
+  (`sender.id === browser.runtime.id`, and the tab and frame we expect). The
+  only one is the page agent's recorded event (`isFromSharedTab` in
+  `src/lib/page-recording.ts`); see Recording below.
 - Do not use `externally_connectable` or web-accessible resources unless a
   feature needs them, and then scope them to exact origins.
 
@@ -148,8 +151,140 @@ so every layer has its own check.
   and is listed in the side panel ("Done on your page", last 20, memory only).
   Typed text is never written to the notice, the log or the answer to the
   server: only its length.
-- Nothing navigates, opens, downloads or uploads by command. A click can
-  follow a link, as a person's would.
+- Nothing navigates, opens, downloads or uploads by command, with one
+  exception: a replay of the person's own recording opens the addresses that
+  recording opened (next section but one). A click can follow a link, as a
+  person's would.
+
+### Recording (what the person themselves does)
+
+Sharing shows a page; recording also keeps what its owner does on it, so it
+is a separate choice with its own rules.
+
+- **Consent.** Off by default. The person starts it with **Record** in the
+  side panel, which appears only while sharing is on, and stops it there. It
+  ends whenever sharing ends (the switch, an admin's "pause", signing out) and
+  never resumes by itself: its state is in `storage.session` (`pageRecording`),
+  gone when the browser closes. The server cannot start a recording.
+- **What is kept**, on the signed-in LuckyPlans server, where admins can read
+  it: each click (and what a checkbox became), **the text typed into a field**
+  (once, when the person leaves the field or presses Enter), the option chosen
+  in a select list, Enter, Escape and (in menus and pick lists) arrow keys,
+  form submits, each address the shared tab opens, and notes the person
+  writes in the side panel. Each comes with a description of the element
+  (kind, label, name, its form, the nearest heading, which one it is among
+  elements that read the same) and the page's address and title. The server
+  keeps the captures sharing already sends alongside them.
+- **What is never kept.** What is typed into a password field, a field whose
+  `autocomplete` is a card, password or one-time-code token, or one whose
+  name, id, label or placeholder reads like a secret: the event says only
+  that something was typed there. Text or a note that looks like a private
+  key or a recovery phrase. Mouse movement, scrolling, and keys other than
+  the ones above. The server applies the same rules again.
+- **Whose actions.** Only real input: the recorder ignores events that are
+  not trusted (made by the page's scripts) and everything page control does
+  on an admin's request.
+- **Where from.** `page-agent.ts` listens on the shared tab's top frame only
+  while recording. It sends each event to the background with
+  `runtime.sendMessage` (a click may unload the page); the background takes
+  an event only from this extension, the shared tab and its top frame, and
+  answers `false` to any other page, which turns that page's recorder off.
+  Other tabs, frames and pages opened in the background are not recorded.
+- **No new permission.** It uses `scripting` and the `<all_urls>` access
+  sharing already asked for.
+- A page that finishes loading slowly is recorded from the moment the tab
+  reports its new address or title, not from the first pixel: a click in the
+  first instant of a new page can be missed.
+
+### Replay (repeating one of the person's own recordings)
+
+A replay runs a whole recording on the shared tab without a person
+confirming each step, so it is narrower than page control in who and what.
+
+- **Whose, and where.** Only a recording the signed-in person made
+  themselves, started by them in the web app, run in their own browser. The
+  server refuses anyone else (be `docs/browser-replay.md`); an admin cannot
+  replay a recording in another person's browser.
+- **Consent.** The same "Allow page control" switch as page control, and
+  sharing on. A replay is refused while the switch is off, and stops before
+  its next step when the switch or sharing goes off, when another tab becomes
+  the shared one, when the person presses **Stop replay** in the side panel,
+  or when the server says it was stopped in the web app. It is not run while
+  the person is recording. One runs at a time. It does not survive a restart
+  of the extension and never resumes.
+- **What a plan is.** Data from the server, checked here before anything
+  runs (`cleanPlan` in `page-replay.ts`): steps of a known kind (open,
+  click, type, select, press, manual), each with a description of its
+  element (kind, label, name, form, heading, position among elements that
+  read the same) and a value. Never a selector, HTML or code. A plan with an
+  unknown kind, or one that opens anything but an `http(s)` address, is not
+  run at all.
+- **Navigation.** A replay is the only thing that sends the shared tab to an
+  address by command: the addresses the recording itself opened, in the
+  shared tab only. No new tab, no download, no upload.
+- **Every guard of page control holds**: nothing is typed into secret
+  fields, nothing that looks like a key or a recovery phrase is typed,
+  hidden, disabled and covered elements are not acted on, file inputs are not
+  touched, the same keys only, the same 20 actions a minute (a replay slows
+  down to that; it does not fail on it). Scripted events, no `debugger`.
+- **Secrets stay the person's.** A recording never holds what was typed into
+  a secret field, so a replay cannot type it: at such a step (and at a file
+  to pick) it outlines the field, shows a notice, and waits up to five
+  minutes for the person to do it themselves. It goes on when the field is
+  filled in and left, or when they press **Continue**. What they typed is not
+  read into any answer.
+- **A check per step; no guessing.** A step's element must be found by its
+  description, and be the only one it could be: when it is not there within
+  15 seconds, or several fit and nothing tells them apart, the replay fails
+  at that step and nothing after it runs. A checkbox already in the recorded
+  state is not clicked again. When the recording went to another address
+  after a step, the page must reach an address of the same kind (same site
+  and path, numbers and ids aside) or the replay fails.
+- **Seen and recorded.** Each action shows the page notice and outline; the
+  side panel shows the step being run; the start and the end of a replay are
+  listed under "Done on your page". Each step's outcome goes to the server
+  (never typed text: only its length), where the web app shows it.
+- **No new permission.** `tabs.update` on the shared tab needs none beyond
+  what sharing already has.
+- Known limits: top frame only, like recording. Sites that insist on real
+  (trusted) input ignore scripted events. If the person submits a form
+  themselves during a manual step, the steps recorded after it may no longer
+  fit the page, and the replay fails there.
+
+### Workflow runs (a replay of what was learned from several recordings)
+
+A workflow of one of the person's own browser agents (be
+`docs/browser-agents.md`) reaches the extension as the same kind of plan,
+through the same command, and runs under everything above: whose and where,
+consent, what a plan is, navigation, every guard of page control. The values
+of its parameters are filled in on the server, so the extension sees plain
+steps. Two things differ from replaying one recording.
+
+- **Optional steps.** A step the workflow marks optional (it was in some of
+  the recordings only) is looked for during 5 seconds and skipped when its
+  element is not there. The first step is never optional.
+- **Asking the workflow analyst.** Only when the agent's owner set its
+  repairs to "confirm" or "auto", and only for a step whose element was not
+  found. The extension publishes the page as it is now (the same capture
+  sharing sends) and asks the server; the server puts the step and the list
+  of the page's elements to a model (the workflow analyst, a role chat on a
+  research node), at most three times in a run. What comes back is one of:
+  use another element, leave the step out, or stop.
+  - The extension takes **only the element's description** from the answer
+    (`cleanRepairStep`): the action and the value stay those of the workflow
+    step. The analyst cannot make it type something else, open an address,
+    or turn a click into typing. No selector, HTML or code is taken.
+  - The element is then found and acted on like any recorded one, under every
+    guard above, **once**. A failure after the advice fails the run.
+  - With "confirm" (the default) the side panel shows what the analyst
+    suggests and why, and nothing is done until the person presses
+    **Continue**; **Stop replay** refuses it. With "auto" it is done at once,
+    and shown in the step's outcome ("With the analyst's help …").
+  - No answer within four minutes, or any answer the extension cannot use,
+    fails the step as before.
+- What this adds to what leaves the browser: nothing new in kind. The page's
+  elements (labels, never values) already go to the server while sharing is
+  on; during a repair the server shows them to the model.
 
 ## Secrets
 

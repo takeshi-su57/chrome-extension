@@ -4,12 +4,25 @@
  * script (entrypoints/page-agent.ts) and called by the background through
  * `callPageAgent` (page-share-controller.ts).
  *
- * It does two things:
+ * It does three things:
  *  - `extract`: lists the page's forms, fields, buttons and links, gives each
  *    a ref ("e12") and reports the page's text. Field values are never read
  *    into what is sent.
  *  - `act`: outlines, scrolls to, clicks, types into, selects in or presses a
  *    key on ONE element, and says what it did.
+ *  - `record`: while the person records (the side panel's "Record" button),
+ *    reports what THEY do on the page: clicks, typed text, chosen options,
+ *    key presses and form submits, each with a description of the element
+ *    that can find it again on a later visit. Only real input counts
+ *    (trusted events): what `act` does and what the page scripts is not
+ *    recorded. Text typed into a secret field is never reported.
+ *  - `replay`: runs ONE step of a replay of the person's own recording: it
+ *    finds the step's element again by its recorded description (what it is
+ *    and reads, never a selector) and clicks, types, selects or presses as
+ *    `act` would, under the same guards; or, for a step that is the
+ *    person's (a secret to type, a file to pick), points at the element and
+ *    says whether they have done it. An element that is not there, or not
+ *    the only one it could be, is not acted on.
  *
  * What an action may name: a ref this agent issued, a point of the viewport,
  * or text the page shows. Never a selector, HTML or code: the server and the
@@ -29,7 +42,9 @@
  * panel's "Allow page control" switch); this file is told with `control`.
  */
 
-export const PAGE_AGENT_VERSION = 2;
+import { sameShape } from './page-replay';
+
+export const PAGE_AGENT_VERSION = 5;
 
 export const PAGE_LIMITS = {
   maxElements: 400,
@@ -114,10 +129,96 @@ export interface PageActionResult {
   ref: string | null;
 }
 
+/** What the person can be recorded doing on a page (the background adds navigate and note). */
+export const RECORDED_KINDS = ['click', 'type', 'select', 'press', 'submit'] as const;
+export type RecordedKind = (typeof RECORDED_KINDS)[number];
+
+/**
+ * The element a recorded event was about, described so it can be found again
+ * on a later visit: what names it, where it sits, and which one it is among
+ * elements that read the same. Not a selector. Never a field's value.
+ */
+export interface RecordedTarget {
+  /** This document's ref for it: the next capture lists it under the same one. */
+  ref: string;
+  kind: string;
+  type: string | null;
+  tag: string;
+  role: string | null;
+  name: string | null;
+  label: string | null;
+  placeholder: string | null;
+  /** Its own text, when that is not its label (buttons, links, other elements). */
+  text: string | null;
+  /** Where a link goes. */
+  href: string | null;
+  /** The label of the form it is in. */
+  formLabel: string | null;
+  /** The nearest heading above it. */
+  context: string | null;
+  /** Which one it is, from 0, among the page's elements of that kind and label. */
+  ordinal: number | null;
+  matches: number | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface RecordedEvent {
+  kind: RecordedKind;
+  /** ISO time, by this browser's clock. */
+  at: string;
+  pageId: string;
+  target: RecordedTarget;
+  /**
+   * type: the field's text. select: the option. press: the key. click:
+   * "checked" or "unchecked" for a checkbox or radio button, else null.
+   */
+  value: string | null;
+  /** The text was left out: the field or the text looks like a secret. */
+  redacted: boolean;
+}
+
+/** Where recorded events go (entrypoints/page-agent.ts sends them to the background). */
+export type RecordSink = (event: RecordedEvent) => void;
+
+export interface PageAgentOptions {
+  /** Tests only: also record scripted events (a test cannot make a trusted one). */
+  recordUntrusted?: boolean;
+}
+
+/** One step of a replay, as the background asks for it (page-replay.ts). */
+export interface ReplayStepRequest {
+  /** click, type, select, press, or manual (the person does it; the agent watches). */
+  kind: string;
+  /** The background's switch: without it, nothing is replayed. */
+  control: boolean;
+  target: Partial<RecordedTarget> | null;
+  /** type: the text. select: the option. press: the key. */
+  value?: string | null;
+  /** click: what a checkbox or radio button is to be afterwards. */
+  expectChecked?: boolean | null;
+  /** manual: what the person is asked to do. */
+  summary?: string | null;
+  /** Only find the element and say whether it can be acted on now. */
+  probe?: boolean;
+}
+
+export interface ReplayStepResult {
+  /** waiting: not possible yet (the element is not there, is covered, or the person has not done their part). */
+  state: 'done' | 'waiting' | 'failed';
+  message: string | null;
+  ref: string | null;
+}
+
 export interface PageAgent {
   version: number;
   extract(maxElements?: number, maxChars?: number): PageExtract;
   act(request: PageActionRequest): PageActionResult;
+  /** Turns the recorder on or off; returns whether it is on. */
+  record(on: boolean): boolean;
+  replay(request: ReplayStepRequest): ReplayStepResult;
 }
 
 const LISTED =
@@ -160,8 +261,14 @@ export function looksLikeSecret(value: string): boolean {
   return [12, 15, 18, 21, 24].includes(words.length) && words.every((w) => /^[a-z]{3,8}$/.test(w));
 }
 
+const HEADINGS = 'h1,h2,h3,h4,h5,h6,[role="heading"],legend';
+const EDITABLE = '[contenteditable=""],[contenteditable="true"],[role="textbox"]';
+
 /** A new agent for this document. `installPageAgent` keeps one per page. */
-export function createPageAgent(): PageAgent {
+export function createPageAgent(
+  sink: RecordSink | null = null,
+  options: PageAgentOptions = {},
+): PageAgent {
   // getRandomValues, not randomUUID: that one does not exist on http pages.
   const pageId = [...crypto.getRandomValues(new Uint8Array(6))]
     .map((byte) => byte.toString(16).padStart(2, '0'))
@@ -178,6 +285,11 @@ export function createPageAgent(): PageAgent {
     previous: [property: string, value: string, priority: string][];
   } | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let recording = false;
+  /** True while `act` runs: what it does to the page is not the person's doing. */
+  let acting = false;
+  /** Fields the person typed into since their text was last reported. */
+  const dirty = new Set<Element>();
 
   const clean = (value: string | null | undefined, max: number = PAGE_LIMITS.maxChars) => {
     const text = (value ?? '').replace(/\s+/g, ' ').trim();
@@ -485,11 +597,11 @@ export function createPageAgent(): PageAgent {
   };
 
   /** Tells the person at the browser what was just done on their page. */
-  const notice = (text: string) => {
+  const notice = (text: string, tag = '') => {
     document.querySelector(`[${NOTICE}]`)?.remove();
     if (noticeTimer) clearTimeout(noticeTimer);
     const host = document.createElement('div');
-    host.setAttribute(NOTICE, '');
+    host.setAttribute(NOTICE, tag);
     const styles: [string, string][] = [
       ['all', 'initial'],
       ['position', 'fixed'],
@@ -560,6 +672,20 @@ export function createPageAgent(): PageAgent {
     return { ok: true, message: `Clicked ${describe(el)}`, ref: refOf(el) };
   };
 
+  /** A field whose type, autocomplete or naming says it takes a secret. */
+  const secretField = (el: Element): boolean => {
+    if (el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'password') return true;
+    const names = [
+      el.getAttribute('name'),
+      el.id,
+      el.getAttribute('placeholder'),
+      labelOf(el, 'input'),
+    ].join(' ');
+    return (
+      SECRET_AUTOCOMPLETE.test(el.getAttribute('autocomplete') ?? '') || SECRET_NAME.test(names)
+    );
+  };
+
   /** Why nothing may be typed here, or null. */
   const untypeable = (el: Element): string | null => {
     const tag = el.tagName.toLowerCase();
@@ -572,16 +698,7 @@ export function createPageAgent(): PageAgent {
       return `${describe(el)} is not a field that takes text`;
     }
     if ((el as HTMLInputElement).readOnly) return `${describe(el)} is read-only`;
-    const names = [
-      el.getAttribute('name'),
-      el.id,
-      el.getAttribute('placeholder'),
-      labelOf(el, 'input'),
-    ].join(' ');
-    if (
-      SECRET_AUTOCOMPLETE.test(el.getAttribute('autocomplete') ?? '') ||
-      SECRET_NAME.test(names)
-    ) {
+    if (secretField(el)) {
       return `${describe(el)} looks like a field for a secret (password, card, code, key): type it yourself`;
     }
     return null;
@@ -725,6 +842,15 @@ export function createPageAgent(): PageAgent {
   };
 
   function act(request: PageActionRequest): PageActionResult {
+    acting = true;
+    try {
+      return perform(request);
+    } finally {
+      acting = false;
+    }
+  }
+
+  function perform(request: PageActionRequest): PageActionResult {
     const action = request.action;
     if (action === 'clear-highlight') {
       unmark();
@@ -776,26 +902,453 @@ export function createPageAgent(): PageAgent {
     return result;
   }
 
-  return { version: PAGE_AGENT_VERSION, extract, act };
+  // ── Recording what the person does ────────────────────────────────────────
+
+  /** A field the person can type in: a text input, a textarea, or an editable box. */
+  const typeable = (el: Element): boolean => {
+    // A password field too: that the person typed there is a step, though never what.
+    if (el.tagName === 'INPUT')
+      return [...TYPEABLE_INPUTS, 'password'].includes((el as HTMLInputElement).type);
+    return el.tagName === 'TEXTAREA' || el.matches(EDITABLE);
+  };
+  const multiline = (el: Element): boolean => el.tagName === 'TEXTAREA' || el.matches(EDITABLE);
+  /** The field an input event belongs to: inside an editable box, the box. */
+  const fieldOf = (el: Element): Element =>
+    el.tagName === 'INPUT' ? el : (el.closest(EDITABLE) ?? el);
+
+  /** The last heading before the element, looking outwards from it. */
+  const contextOf = (el: Element): string | null => {
+    for (let scope = el.parentElement, depth = 0; scope && depth < 15; depth++) {
+      let found: Element | null = null;
+      for (const heading of scope.querySelectorAll(HEADINGS)) {
+        if (heading === el || heading.contains(el) || el.contains(heading)) continue;
+        if (!(heading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) break;
+        found = heading;
+      }
+      const text = textOf(found);
+      if (text) return text;
+      scope = scope.parentElement;
+    }
+    return null;
+  };
+
+  const describeTarget = (el: Element): RecordedTarget => {
+    const kind = kindOf(el) ?? 'other';
+    const base = toElement(el, kind, PAGE_LIMITS.maxChars);
+    // A field's text is its value: only what is not a field has text to report.
+    const text = ['button', 'link', 'other'].includes(kind) ? textOf(el) : null;
+    const form =
+      kind === 'form' ? null : ((el as HTMLInputElement).form ?? el.closest('form') ?? null);
+    let ordinal: number | null = null;
+    let matches: number | null = null;
+    if (kind !== 'other' && base.label) {
+      const all: { el: Element; kind: string }[] = [];
+      listed(document, all, 5_000);
+      const same = all.filter((f) => f.kind === kind && labelOf(f.el, f.kind) === base.label);
+      const index = same.findIndex((f) => f.el === el);
+      if (index >= 0) {
+        ordinal = index;
+        matches = same.length;
+      }
+    }
+    return {
+      ref: base.ref,
+      kind,
+      type: kind === 'other' ? null : base.type,
+      tag: el.tagName.toLowerCase(),
+      role: clean(el.getAttribute('role'), 30),
+      name: base.name,
+      label: base.label,
+      placeholder: base.placeholder,
+      text: text && text !== base.label ? text : null,
+      href: kind === 'link' ? clean((el as HTMLAnchorElement).href, 2_000) : null,
+      formLabel: form ? labelOf(form, 'form') : null,
+      context: contextOf(el),
+      ordinal,
+      matches,
+      x: base.x,
+      y: base.y,
+      width: base.width,
+      height: base.height,
+    };
+  };
+
+  const emit = (kind: RecordedKind, el: Element, value: string | null, redacted = false) => {
+    if (!sink) return;
+    // Listed from now on, so the next capture shows it under the same ref.
+    pin(el);
+    sink({
+      kind,
+      at: new Date().toISOString(),
+      pageId,
+      target: describeTarget(el),
+      value,
+      redacted,
+    });
+  };
+
+  /** Reports what a field holds now, once per round of typing. Never a secret. */
+  const commit = (el: Element, text?: string) => {
+    if (!dirty.delete(el) || !el.isConnected) return;
+    const field = el as HTMLInputElement;
+    const raw =
+      text ??
+      (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+        ? field.value
+        : (el as HTMLElement).innerText || el.textContent || '');
+    const value = raw.slice(0, PAGE_LIMITS.maxTypeChars);
+    const redacted = secretField(el) || looksLikeSecret(value);
+    emit('type', el, redacted ? null : value, redacted);
+  };
+  const commitAll = (within?: Element) => {
+    for (const el of [...dirty]) if (!within || within.contains(el)) commit(el);
+  };
+
+  /** The element an event really started on (inside open shadow roots too). */
+  const sourceOf = (event: Event): Element | null => {
+    const first = event.composedPath()[0] ?? event.target;
+    return first instanceof Element ? first : null;
+  };
+  /** Only the person's own input is recorded, and nothing a recorder error could break. */
+  const heard = (handle: (event: Event, el: Element) => void) => (event: Event) => {
+    if (acting || (!event.isTrusted && !options.recordUntrusted)) return;
+    try {
+      const el = sourceOf(event);
+      if (el && !el.hasAttribute(NOTICE)) handle(event, el);
+    } catch {
+      // The page goes on as if nothing listened.
+    }
+  };
+
+  const onClick = heard((_event, source) => {
+    let el = widen(source);
+    if (el === document.documentElement || el === document.body) return;
+    if (el instanceof HTMLLabelElement) {
+      // The browser clicks the label's control next: that click is the one recorded.
+      if (el.control && !isDisabled(el.control)) return;
+      el = source;
+    }
+    // A click into a field only puts the caret there; what is typed or chosen is recorded.
+    if (typeable(el) || el.tagName === 'SELECT') return;
+    commitAll();
+    const box = el as HTMLInputElement;
+    const toggles = el.tagName === 'INPUT' && (box.type === 'checkbox' || box.type === 'radio');
+    emit('click', el, toggles ? (box.checked ? 'checked' : 'unchecked') : null);
+  });
+
+  const onInput = heard((_event, source) => {
+    const el = fieldOf(source);
+    if (typeable(el)) dirty.add(el);
+  });
+
+  const onChange = heard((_event, source) => {
+    if (source instanceof HTMLSelectElement) {
+      const chosen = [...source.selectedOptions]
+        .map((option) => clean(option.textContent) ?? option.value)
+        .join(', ');
+      emit('select', source, chosen.slice(0, PAGE_LIMITS.maxTypeChars));
+    } else commit(fieldOf(source));
+  });
+
+  const onFocusOut = heard((_event, source) => {
+    commit(fieldOf(source));
+  });
+
+  const onKeyDown = heard((heardEvent, source) => {
+    const event = heardEvent as KeyboardEvent;
+    const key = event.key;
+    if (event.isComposing || !(PRESS_KEYS as readonly string[]).includes(key)) return;
+    if (event.altKey || event.shiftKey) return;
+    const el = fieldOf(source);
+    const shortcut = event.ctrlKey || event.metaKey;
+    if (key !== 'Enter' && key !== 'Escape') {
+      // Arrows move the caret in a field: they count only where they pick from a list.
+      // In a select list the option they end on is what is recorded.
+      const picks = el.getAttribute('role') === 'combobox' || el.hasAttribute('aria-expanded');
+      if (shortcut || el.tagName === 'SELECT' || (typeable(el) && !picks)) return;
+    }
+    if (key === 'Enter' && multiline(el) && !shortcut) {
+      // In a box of several lines Enter is a new line, unless the page takes the text away (a chat box sending).
+      const field = el as HTMLTextAreaElement;
+      const before = el.tagName === 'TEXTAREA' ? field.value : field.innerText || '';
+      if (!dirty.has(el) || !before.trim()) return;
+      setTimeout(() => {
+        if (!recording) return;
+        const after = el.tagName === 'TEXTAREA' ? field.value : field.innerText || '';
+        if (el.isConnected && after.trim().length >= before.trim().length) return;
+        try {
+          if (el.isConnected) {
+            commit(el, before);
+            emit('press', el, 'Enter');
+          }
+        } catch {
+          // As in `heard`.
+        }
+      }, 80);
+      return;
+    }
+    if (key === 'Escape' && shortcut) return;
+    commit(el);
+    emit('press', el, key);
+  });
+
+  const onSubmit = heard((_event, source) => {
+    commitAll(source);
+    emit('submit', source, null);
+  });
+
+  /** The page is going away: what was typed and not yet reported goes out now. */
+  const onPageHide = () => {
+    try {
+      commitAll();
+    } catch {
+      // Nothing to do on the way out.
+    }
+  };
+
+  const LISTENERS: [type: string, listener: (event: Event) => void][] = [
+    ['click', onClick],
+    ['input', onInput],
+    ['change', onChange],
+    ['focusout', onFocusOut],
+    ['keydown', onKeyDown],
+    ['submit', onSubmit],
+  ];
+
+  function record(on: boolean): boolean {
+    const wanted = on && Boolean(sink);
+    if (wanted === recording) return recording;
+    recording = wanted;
+    if (recording) {
+      // Capture phase: heard before the page can stop the event.
+      for (const [type, listener] of LISTENERS) document.addEventListener(type, listener, true);
+      window.addEventListener('pagehide', onPageHide);
+    } else {
+      onPageHide();
+      dirty.clear();
+      for (const [type, listener] of LISTENERS) document.removeEventListener(type, listener, true);
+      window.removeEventListener('pagehide', onPageHide);
+    }
+    return recording;
+  }
+
+  // ── Replaying a recorded step ─────────────────────────────────────────────
+
+  const KIND_WORDS: Record<string, string> = {
+    input: 'field',
+    textarea: 'field',
+    select: 'list',
+    other: 'element',
+  };
+
+  /**
+   * The element a recorded description means on this page, or why there is
+   * none: it has the same kind and reads the same, and among several such it
+   * is the one with the same name, address, form and heading, or the one at
+   * the same position when there are as many as there were.
+   */
+  const locate = (target: Partial<RecordedTarget>): Element | string => {
+    const kind = target.kind ?? 'other';
+    if (kind === 'other') {
+      const query = clean(target.text ?? target.label, PAGE_LIMITS.maxTargetTextChars);
+      if (!query) return 'The recording does not say what this element reads';
+      const found = byText(query);
+      if (found instanceof Element) return found;
+      return /^Nothing/.test(found.message ?? '')
+        ? `Nothing on the page reads “${query}”`
+        : `Several places on the page read “${query}”: the replay cannot tell which one was meant`;
+    }
+    const all: { el: Element; kind: string }[] = [];
+    listed(document, all, 5_000);
+    const ofKind = all.filter((f) => f.kind === kind).map((f) => f.el);
+    const nameOf = (el: Element) => clean(el.getAttribute('name')) ?? clean(el.id);
+    const reads = target.label ?? target.placeholder ?? target.name ?? null;
+    if (!reads) return 'The recording does not say what names this element';
+    const named = `${KIND_WORDS[kind] ?? kind} “${reads}”`;
+    let same: Element[];
+    if (target.label) {
+      same = ofKind.filter((el) => labelOf(el, kind) === target.label);
+      // A label that changes between visits (a count in it): the element's own name still tells.
+      if (!same.length && target.name) same = ofKind.filter((el) => nameOf(el) === target.name);
+    } else if (target.placeholder) {
+      same = ofKind.filter(
+        (el) => !labelOf(el, kind) && clean(el.getAttribute('placeholder')) === target.placeholder,
+      );
+    } else {
+      // Described by its name only: what it reads differs from visit to visit.
+      same = ofKind.filter((el) => nameOf(el) === target.name);
+    }
+    if (!same.length) return `No ${named} on the page`;
+    if (same.length === 1 && same[0]) return same[0];
+
+    let left = same;
+    /** Keeps the ones that also match this, unless none does (that part of the page changed). */
+    const narrow = (keep: (el: Element) => boolean) => {
+      const kept = left.filter(keep);
+      if (kept.length) left = kept;
+    };
+    if (target.name) narrow((el) => nameOf(el) === target.name);
+    if (target.type) narrow((el) => (el as HTMLInputElement).type === target.type);
+    if (target.href) {
+      const href = target.href;
+      narrow((el) => (el as HTMLAnchorElement).href === href);
+      narrow((el) => sameShape(href, (el as HTMLAnchorElement).href));
+    }
+    if (target.formLabel) {
+      narrow((el) => {
+        const form = (el as HTMLInputElement).form ?? el.closest('form');
+        return Boolean(form) && labelOf(form as Element, 'form') === target.formLabel;
+      });
+    }
+    if (target.context) narrow((el) => contextOf(el) === target.context);
+    if (left.length === 1 && left[0]) return left[0];
+    const recorded = typeof target.ordinal === 'number' ? same[target.ordinal] : undefined;
+    if (target.matches === same.length && recorded && left.includes(recorded)) return recorded;
+    narrow(isVisible);
+    if (left.length === 1 && left[0]) return left[0];
+    return `${String(left.length)} elements on the page are a ${named}: the replay cannot tell which one was meant`;
+  };
+
+  /** Whether a checkbox, radio button or switch is on; null when the element is none of those. */
+  const checkedOf = (el: Element): boolean | null => {
+    if (el instanceof HTMLInputElement && ['checkbox', 'radio'].includes(el.type)) {
+      return el.checked;
+    }
+    const aria = el.getAttribute('aria-checked');
+    return aria === 'true' ? true : aria === 'false' ? false : null;
+  };
+
+  /** Whether the person has done their part of a manual step, as far as the page shows. */
+  const filledIn = (el: Element): boolean => {
+    if (el instanceof HTMLInputElement && el.type === 'file') return Boolean(el.files?.length);
+    // Still typing while the cursor is in it.
+    if (document.activeElement === el || el.contains(document.activeElement)) return false;
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      return el.value.length > 0;
+    }
+    if (el.matches(EDITABLE)) return Boolean(textOf(el));
+    return false;
+  };
+
+  function replay(request: ReplayStepRequest): ReplayStepResult {
+    acting = true;
+    try {
+      return replayStep(request);
+    } finally {
+      acting = false;
+    }
+  }
+
+  function replayStep(request: ReplayStepRequest): ReplayStepResult {
+    const answer = (
+      state: ReplayStepResult['state'],
+      text: string | null,
+      el?: Element,
+    ): ReplayStepResult => ({ state, message: text, ref: el ? refOf(el) : null });
+    const kind = request.kind;
+    if (!request.control) {
+      return answer(
+        'failed',
+        'Page control is off: the person at this browser turns it on in the extension',
+      );
+    }
+    if (!['click', 'type', 'select', 'press', 'manual'].includes(kind)) {
+      return answer('failed', `Unknown step “${kind}”`);
+    }
+    if (!request.target) return answer('failed', 'The step does not say which element it is about');
+    const found = locate(request.target);
+    if (!(found instanceof Element)) return answer('waiting', found);
+    const el = found;
+    pin(el);
+
+    if (kind === 'manual') {
+      if (!isVisible(el)) return answer('waiting', `${describe(el)} is hidden on the page`, el);
+      if (filledIn(el)) return answer('done', `You filled in ${describe(el)}`, el);
+      if (highlighted?.element.deref() !== el) {
+        mark(el);
+        scrollTo(el);
+      }
+      // Shown again when it went away, or when another notice took its place.
+      if (!document.querySelector(`[${NOTICE}="waiting"]`)) {
+        notice(
+          `Replay is waiting for you: ${clean(request.summary, 120) ?? `fill in ${describe(el)}`}. Then click outside the field, or press Continue in the extension.`,
+          'waiting',
+        );
+      }
+      return answer('waiting', `Waiting for you at ${describe(el)}`, el);
+    }
+
+    const value = request.value ?? '';
+    // What may never be typed is refused first, and for good: waiting would not change it.
+    const secret = kind === 'type' ? untypeable(el) : null;
+    if (secret) return answer('failed', secret, el);
+    const refusal = blocked(el, { action: kind, control: true });
+    if (refusal) return answer('waiting', refusal, el);
+    if (request.probe) return answer('done', null, el);
+
+    const expected = kind === 'click' ? (request.expectChecked ?? null) : null;
+    let result: PageActionResult;
+    if (expected !== null && checkedOf(el) === expected) {
+      // Clicking would undo it.
+      result = {
+        ok: true,
+        message: `${describe(el)} is already ${expected ? 'on' : 'off'}`,
+        ref: refOf(el),
+      };
+    } else if (kind === 'click') {
+      result = click(el);
+      // A real checkbox answers at once; a scripted one may take a moment, so it is not judged here.
+      if (expected !== null && el instanceof HTMLInputElement && el.checked !== expected) {
+        return answer(
+          'failed',
+          `${describe(el)} is ${el.checked ? 'on' : 'off'} after the click, not ${expected ? 'on' : 'off'} as in the recording`,
+          el,
+        );
+      }
+    } else {
+      result =
+        kind === 'type'
+          ? type(el, value)
+          : kind === 'select'
+            ? select(el, value)
+            : press(el, value);
+    }
+    if (!result.ok) return answer('failed', result.message, el);
+    if (el.isConnected) mark(el);
+    notice(`Replay: ${result.message ?? 'done'}`);
+    return answer('done', result.message, el);
+  }
+
+  return { version: PAGE_AGENT_VERSION, extract, act, record, replay };
 }
 
 /** Puts the agent on the page's isolated-world global, once per document and version. */
-export function installPageAgent(): PageAgent {
-  const scope = globalThis as { __luckyplansAgent?: PageAgent };
+export function installPageAgent(sink: RecordSink | null = null): PageAgent {
+  const scope = globalThis as { __luckyplansAgent?: Partial<PageAgent> };
   if (scope.__luckyplansAgent?.version !== PAGE_AGENT_VERSION) {
-    scope.__luckyplansAgent = createPageAgent();
+    // An older agent (the extension updated while the page was open) stops listening.
+    scope.__luckyplansAgent?.record?.(false);
+    scope.__luckyplansAgent = createPageAgent(sink);
   }
-  return scope.__luckyplansAgent;
+  return scope.__luckyplansAgent as PageAgent;
 }
 
 /**
  * Runs inside the page (scripting.executeScript sends only this function's
  * source): must be self-contained. Calls the agent the unlisted script put there.
  */
-export function callPageAgent(method: 'extract' | 'act', argument: unknown): unknown {
+export function callPageAgent(
+  method: 'extract' | 'act' | 'record' | 'replay',
+  argument: unknown,
+  recording?: boolean | null,
+): unknown {
   const agent = (globalThis as { __luckyplansAgent?: Record<string, (a: unknown) => unknown> })
     .__luckyplansAgent;
   if (!agent) throw new Error('The page agent is not installed');
+  // Every call says whether the person is recording, so a new document starts (or stops) at once.
+  if (typeof recording === 'boolean') agent.record?.(recording);
+  if (method === 'record') return recording ?? null;
   if (method === 'extract') return agent.extract?.(undefined);
+  if (method === 'replay') return agent.replay?.(argument);
   return agent.act?.(argument);
 }

@@ -2,19 +2,47 @@ import { createClient, type Client } from 'graphql-ws';
 import { browser, type Browser } from 'wxt/browser';
 
 import {
+  appendBrowserRecordingEvents,
+  browserReplayPlan,
   browserShareCommandsSubscription,
   graphqlWsUrl,
+  isRecordingClosed,
   isUnknownToServer,
   pendingBrowserShareCommands,
   publishBrowserShare,
+  browserReplayRepair,
+  requestBrowserReplayRepair,
+  reportBrowserReplay,
   reportBrowserShareCommand,
   SERVER_LEVELS,
+  startBrowserRecording,
+  stopBrowserRecording,
+  type BrowserRecordingEventInput,
   type BrowserShareCommand,
   type BrowserSnapshotInput,
   type PublishBrowserShareInput,
   type ServerLevel,
 } from './api';
-import { callPageAgent, type PageActionResult, type PageExtract } from './page-agent';
+import {
+  callPageAgent,
+  looksLikeSecret,
+  type PageActionResult,
+  type PageExtract,
+  type ReplayStepResult,
+} from './page-agent';
+import {
+  cleanTitle,
+  fromPage,
+  isFromSharedTab,
+  isRecordedEvent,
+  navigation,
+  note,
+  PAGE_RECORDING,
+  RecordingQueue,
+  type SenderLike,
+} from './page-recording';
+import { cleanPlan, REPLAY_COMMAND, type PageReplayState, type ReplayPlan } from './page-replay';
+import { runReplay } from './page-replay-runner';
 import {
   ActionBudget,
   actionRequest,
@@ -36,9 +64,12 @@ import {
   ALL_SITES,
   pageControlItem,
   pageControlLogItem,
+  pageRecordingItem,
+  pageReplayItem,
   pageShareStatusItem,
   pageSharingItem,
   seenCommandsItem,
+  type PageRecordingState,
   type PageShareStatus,
 } from './page-share-state';
 import { sessionFor, type Session } from './session';
@@ -61,6 +92,21 @@ import { serverUrlItem } from './settings';
  * pings every 15 s) keeps the worker alive while sharing (Chrome 116+);
  * if Chrome restarts the worker anyway, background.ts starts this again
  * from the stored switch.
+ *
+ * Recording (the side panel's "Record" button, only while sharing): the page
+ * agent reports what the person does on the shared tab, this class adds the
+ * addresses that tab opens and the person's notes, and sends them to the
+ * server in order. Events are sent before the next capture is, so the server
+ * can keep, with each event, the page as the person saw it. Only events from
+ * the top frame of the shared tab are taken.
+ *
+ * Replay (the web app's "Replay" button on one of the person's own
+ * recordings): the server sends a `replay` command naming a plan; this class
+ * fetches it and runs it on the shared tab (page-replay-runner.ts), under
+ * the "Allow page control" switch and its budget of actions a minute. It is
+ * the only thing that sends the shared tab to an address. It stops when the
+ * switch or sharing goes off, when another tab becomes the shared one, and
+ * when the person presses Stop.
  */
 export class PageShareController {
   private running = false;
@@ -82,6 +128,15 @@ export class PageShareController {
   /** What this server knows; steps down when it refuses a newer field or operation. */
   private level: ServerLevel = 'control';
   private readonly version = browser.runtime.getManifest().version;
+  /** Recorded events not sent yet (memory only: a worker restart loses the last moments). */
+  private readonly recorded = new RecordingQueue();
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushing: Promise<void> = Promise.resolve();
+  /** The last tab and address recorded as opened: each is recorded once. */
+  private lastLocation: string | null = null;
+  /** The replay being run: one at a time. */
+  private replaying: { id: string; tabId: number; stop: string | null; continued: boolean } | null =
+    null;
 
   start() {
     if (this.running) return;
@@ -99,6 +154,9 @@ export class PageShareController {
 
   async stop() {
     if (!this.running) return;
+    // Recording never outlives sharing; it ends while the session still works.
+    await this.stopRecording();
+    this.stopReplay('Sharing was turned off');
     this.running = false;
     if (this.timer) clearInterval(this.timer);
     if (this.debounce) clearTimeout(this.debounce);
@@ -123,6 +181,20 @@ export class PageShareController {
     if (this.running) this.schedule(PAGE_SHARE.debounceMs);
   }
 
+  /**
+   * The shared tab is loading something or changed its address: while
+   * recording, the address is recorded and the recorder is put in the new
+   * document at once (the next capture may be seconds away).
+   */
+  onTabUpdated(tabId: number, change: { url?: string }, tab: { url?: string; title?: string }) {
+    if (!this.running || tabId !== this.sharedTabId) return;
+    void (async () => {
+      if (!(await pageRecordingItem.getValue())) return;
+      if (change.url) this.recordLocation(tabId, tab);
+      await this.callAgent(tabId, 'record', null, { immediately: true }).catch(() => undefined);
+    })();
+  }
+
   /** Sign-in or server changed: reconnect the command channel at the next tick. */
   onSessionChanged() {
     this.closeCommands();
@@ -141,6 +213,17 @@ export class PageShareController {
       this.debounce = null;
       void this.tick();
     }, delayMs);
+  }
+
+  /** Captures and publishes the shared tab now, whatever was sent last. */
+  private async publishNow() {
+    if (this.debounce) clearTimeout(this.debounce);
+    this.debounce = null;
+    for (let waited = 0; this.busy && waited < 10_000; waited += 100) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    this.lastSent = null;
+    await this.tick();
   }
 
   private async tick() {
@@ -192,6 +275,12 @@ export class PageShareController {
       : sharedId === undefined
         ? 'Switch to the tab you want to share, or pick one in the LuckyPlans Extension zone'
         : restrictedReason(shared?.url || shared?.pendingUrl);
+    if (shared && sharedId !== undefined && (await pageRecordingItem.getValue())) {
+      // Recorded from here: where the person is (also after switching to another tab).
+      this.recordLocation(sharedId, shared);
+    }
+    // What the person did so far reaches the server before the page as it is now.
+    await this.flushRecorded();
     let snapshot: BrowserSnapshotInput | null = null;
     // A shared tab behind another tab cannot be screenshotted: the server keeps its last capture.
     if (!problem && shared && sharedId !== undefined && choice.visible) {
@@ -275,13 +364,29 @@ export class PageShareController {
     }
   }
 
-  /** Puts the page agent in the tab (idempotent) and calls it. */
-  private async callAgent<T>(tabId: number, method: 'extract' | 'act', argument: unknown) {
-    await browser.scripting.executeScript({ target: { tabId }, files: ['/page-agent.js'] });
+  /**
+   * Puts the page agent in the tab (idempotent) and calls it. Every call
+   * tells the agent whether the person is recording (`recording` overrides
+   * what the stored state says). `immediately`: do not wait for the document
+   * to finish loading.
+   */
+  private async callAgent<T>(
+    tabId: number,
+    method: 'extract' | 'act' | 'record' | 'replay',
+    argument: unknown,
+    { immediately = false, recording }: { immediately?: boolean; recording?: boolean } = {},
+  ) {
+    const record = recording ?? (this.running && Boolean(await pageRecordingItem.getValue()));
+    await browser.scripting.executeScript({
+      target: { tabId },
+      files: ['/page-agent.js'],
+      injectImmediately: immediately,
+    });
     const [frame] = await browser.scripting.executeScript({
       target: { tabId },
       func: callPageAgent,
-      args: [method, argument ?? null],
+      args: [method, argument ?? null, record],
+      injectImmediately: immediately,
     });
     const result: unknown = frame?.result;
     return (result ?? null) as T | null;
@@ -385,7 +490,8 @@ export class PageShareController {
       result = { ok: false, message: message(err), ref: null };
     }
     if (!result.ok && result.message) await this.setStatus({ error: result.message });
-    if (isControlCommand(command.type)) await this.log(command.type, result);
+    if (isControlCommand(command.type) || command.type === REPLAY_COMMAND)
+      await this.log(command.type, result);
     if (command.id) {
       const session = await this.session();
       if (session)
@@ -460,6 +566,18 @@ export class PageShareController {
           this.schedule(control ? 600 : 150);
         }
       }
+      case REPLAY_COMMAND: {
+        if (!isFreshCommand(command, Date.now()))
+          return done(false, 'That request is too old to run now: ask again');
+        try {
+          const plan = await this.prepareReplay(command.value);
+          // Runs on its own: the answer to the command is that it began.
+          void this.replay(plan);
+          return done(true, `Replaying “${plan.title}”: ${String(plan.steps.length)} steps`);
+        } catch (err) {
+          return done(false, message(err));
+        }
+      }
       default:
         return done(false, `This extension does not know "${command.type}": update it`);
     }
@@ -481,6 +599,329 @@ export class PageShareController {
         ...entries,
       ].slice(0, PAGE_CONTROL.logEntries),
     );
+  }
+
+  // ── Replay ────────────────────────────────────────────────────────────────
+
+  /** Fetches and checks the plan of a replay the server asked for. Throws with a message fit to show. */
+  private async prepareReplay(id: string | null | undefined): Promise<ReplayPlan> {
+    if (!id) throw new Error('No replay was named');
+    if (this.replaying) throw new Error('A replay is already running here: stop it first');
+    if (!(await pageControlItem.getValue()))
+      throw new Error(
+        'Page control is off: the person at this browser turns on "Allow page control" in the extension',
+      );
+    if (await pageRecordingItem.getValue())
+      throw new Error('This browser is recording: stop the recording before replaying one');
+    if (this.sharedTabId === null) throw new Error('No tab is shared right now');
+    const session = await this.session();
+    if (!session) throw new Error('Sign in first');
+    const plan = cleanPlan(await browserReplayPlan(session.serverUrl, session.accessToken, id));
+    if (typeof plan === 'string') throw new Error(plan);
+    return plan;
+  }
+
+  /** Runs a plan on the tab that is shared now, to its end or its first failed check. */
+  private async replay(plan: ReplayPlan) {
+    const tabId = this.sharedTabId;
+    if (tabId === null || this.replaying) return;
+    const run = { id: plan.id, tabId, stop: null as string | null, continued: false };
+    this.replaying = run;
+    const state: PageReplayState = {
+      id: plan.id,
+      title: plan.title,
+      total: plan.steps.length,
+      index: 0,
+      summary: null,
+      waitingForYou: false,
+      ask: null,
+      status: 'running',
+      message: null,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+    };
+    await pageReplayItem.setValue(state);
+    const patch = async (change: Partial<PageReplayState>) => {
+      Object.assign(state, change);
+      await pageReplayItem.setValue({ ...state });
+    };
+    const outcome = await runReplay(plan, {
+      now: () => Date.now(),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      halted: async () => {
+        if (run.stop) return run.stop;
+        if (!this.running) return 'Sharing was turned off';
+        if (!(await pageControlItem.getValue())) return '"Allow page control" was turned off';
+        if (this.sharedTabId !== tabId) return 'Another tab became the shared one';
+        return null;
+      },
+      takeAction: () => this.budget.take(Date.now()),
+      open: async (url) => {
+        await browser.tabs.update(tabId, { url });
+      },
+      location: async () => {
+        const tab = await browser.tabs.get(tabId).catch(() => null);
+        return tab ? { url: tab.url ?? null, loading: tab.status !== 'complete' } : null;
+      },
+      step: async (request) => {
+        const result = await this.callAgent<ReplayStepResult>(tabId, 'replay', {
+          ...request,
+          control: await pageControlItem.getValue(),
+        });
+        // The page changed: show it in the shared view.
+        if (!request.probe && request.kind !== 'manual') this.schedule(600);
+        return result;
+      },
+      report: async (index, stepState, text) => {
+        for (let attempt = 0; ; attempt++) {
+          const session = await this.session();
+          if (!session) throw new Error('signed out');
+          try {
+            return await reportBrowserReplay(session.serverUrl, session.accessToken, {
+              id: plan.id,
+              index,
+              state: stepState,
+              message: text,
+            });
+          } catch (err) {
+            if (attempt >= 2) throw err;
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+          }
+        }
+      },
+      progress: (change) => {
+        // A question is answered by a Continue pressed after it was put.
+        if (change.ask) run.continued = false;
+        return patch(change);
+      },
+      continued: () => {
+        const yes = run.continued;
+        run.continued = false;
+        return yes;
+      },
+      requestRepair: async (index, text) => {
+        // The analyst reads the page as the server has it: send it as it is now.
+        await this.publishNow();
+        const session = await this.session();
+        if (!session) throw new Error('signed out');
+        return requestBrowserReplayRepair(session.serverUrl, session.accessToken, {
+          id: plan.id,
+          index,
+          message: text,
+        });
+      },
+      repairAnswer: async (index) => {
+        const session = await this.session();
+        if (!session) throw new Error('signed out');
+        return browserReplayRepair(session.serverUrl, session.accessToken, plan.id, index);
+      },
+    });
+    this.replaying = null;
+    await patch({
+      status: outcome.status,
+      message: outcome.message,
+      index: outcome.index,
+      waitingForYou: false,
+      ask: null,
+      endedAt: new Date().toISOString(),
+    });
+    await this.log(REPLAY_COMMAND, {
+      ok: outcome.status === 'done',
+      message:
+        outcome.status === 'done'
+          ? `Replay of “${plan.title}” finished: ${String(plan.steps.length)} steps`
+          : `Replay of “${plan.title}” ${outcome.status} at step ${String(outcome.index + 1)}${outcome.message ? `: ${outcome.message}` : ''}`,
+      ref: null,
+    });
+    this.schedule(300);
+  }
+
+  /** Stops the replay before its next step. False when none is running. */
+  stopReplay(reason = 'Stopped in the extension'): boolean {
+    if (!this.replaying) return false;
+    this.replaying.stop ??= reason;
+    return true;
+  }
+
+  /** The person did their part of the step the replay waits at. */
+  continueReplay(): boolean {
+    if (!this.replaying) return false;
+    this.replaying.continued = true;
+    return true;
+  }
+
+  // ── Recording ─────────────────────────────────────────────────────────────
+
+  /** Starts a recording of what the person does on the shared tab. Throws with a message fit to show. */
+  async startRecording(title: string) {
+    if (!this.running) throw new Error('Turn on "Share pages" first');
+    const session = await this.session();
+    if (!session) throw new Error('Sign in first');
+    await this.stopRecording();
+    let started;
+    try {
+      started = await startBrowserRecording(session.serverUrl, session.accessToken, {
+        title: cleanTitle(title) || null,
+        extensionVersion: this.version,
+      });
+    } catch (err) {
+      const text = message(err);
+      throw new Error(
+        isUnknownToServer(text) ? 'This server cannot record yet: it needs an update' : text,
+        { cause: err },
+      );
+    }
+    this.recorded.clear();
+    this.lastLocation = null;
+    await pageRecordingItem.setValue({
+      id: started.id,
+      title: started.title,
+      startedAt: started.startedAt,
+      sent: 0,
+      waiting: 0,
+      error: null,
+    });
+    const tabId = this.sharedTabId;
+    if (tabId !== null) {
+      const tab = await browser.tabs.get(tabId).catch(() => null);
+      if (tab) this.recordLocation(tabId, tab);
+      await this.callAgent(tabId, 'record', null, { immediately: true }).catch(() => undefined);
+    }
+  }
+
+  /** Ends the recording: what is still waiting is sent, then the server closes it. */
+  async stopRecording() {
+    const state = await pageRecordingItem.getValue();
+    if (!state) return;
+    if (this.sharedTabId !== null) {
+      // Turning the recorder off makes it report text typed and not yet reported.
+      await this.callAgent(this.sharedTabId, 'record', null, {
+        immediately: true,
+        recording: false,
+      }).catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    await this.flushRecorded();
+    const session = await this.session();
+    if (session)
+      await stopBrowserRecording(session.serverUrl, session.accessToken, state.id).catch(
+        () => undefined,
+      );
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = null;
+    this.recorded.clear();
+    this.lastLocation = null;
+    await pageRecordingItem.setValue(null);
+  }
+
+  /** A note the person writes about what they are doing. Throws with a message fit to show. */
+  async addRecordingNote(text: string) {
+    if (!(await pageRecordingItem.getValue())) throw new Error('Start recording first');
+    // Where the shared tab is now: the status is as old as the last publish.
+    const tab =
+      this.sharedTabId === null ? null : await browser.tabs.get(this.sharedTabId).catch(() => null);
+    const status = await pageShareStatusItem.getValue();
+    const event = note(
+      text,
+      { url: tab?.url ?? status?.sharedUrl, title: tab?.title ?? status?.sharedTitle },
+      new Date(),
+    );
+    if (!event) throw new Error('Write the note first');
+    if (looksLikeSecret(event.value ?? ''))
+      throw new Error('That looks like a key or a recovery phrase: it is not kept');
+    await this.enqueue(event);
+  }
+
+  /**
+   * The page agent reports something the person did. Answers false when this
+   * tab is not being recorded, which turns that page's recorder off.
+   */
+  async onRecorded(event: unknown, sender: SenderLike): Promise<boolean> {
+    if (!this.running || !(await pageRecordingItem.getValue())) return false;
+    // A worker that just restarted does not know the shared tab yet: nothing is taken, the page keeps listening.
+    if (this.sharedTabId === null) return true;
+    if (!isFromSharedTab(sender, browser.runtime.id, this.sharedTabId)) return false;
+    if (!isRecordedEvent(event)) return true;
+    await this.enqueue(fromPage(event, sender.tab ?? {}));
+    // The page probably changed: capture it soon (the events are sent first).
+    this.schedule(600);
+    return true;
+  }
+
+  /** The shared tab is at this address: recorded once per tab and address. */
+  private recordLocation(
+    tabId: number,
+    tab: { url?: string; pendingUrl?: string; title?: string },
+  ) {
+    const url = tab.url || tab.pendingUrl;
+    const location = `${String(tabId)}|${url ?? ''}`;
+    if (location === this.lastLocation) return;
+    const event = navigation({ url, title: tab.title }, new Date());
+    if (!event) return;
+    this.lastLocation = location;
+    void this.enqueue(event);
+  }
+
+  private async enqueue(event: BrowserRecordingEventInput) {
+    this.recorded.push(event);
+    await this.patchRecording({ waiting: this.recorded.size });
+    this.scheduleFlush(PAGE_RECORDING.flushMs);
+  }
+
+  private scheduleFlush(delayMs: number) {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      void this.flushRecorded();
+    }, delayMs);
+  }
+
+  /** Sends what is waiting, one batch after another; flushes never overlap. */
+  private flushRecorded(): Promise<void> {
+    this.flushing = this.flushing.then(() => this.sendRecorded()).catch(() => undefined);
+    return this.flushing;
+  }
+
+  private async sendRecorded() {
+    for (;;) {
+      const state = await pageRecordingItem.getValue();
+      const batch = this.recorded.batch();
+      if (!state || !batch.length) return;
+      const session = await this.session();
+      if (!session) {
+        await this.patchRecording({ error: 'Sign in to keep recording' });
+        return;
+      }
+      try {
+        await appendBrowserRecordingEvents(session.serverUrl, session.accessToken, {
+          recordingId: state.id,
+          events: batch,
+        });
+      } catch (err) {
+        const text = message(err);
+        if (isRecordingClosed(text)) {
+          // The server will take no more for this recording: it ends here too.
+          this.recorded.clear();
+          await pageRecordingItem.setValue(null);
+          await this.setStatus({ error: `Recording stopped: ${text}` });
+          return;
+        }
+        await this.patchRecording({ error: `Not sent yet: ${text}` });
+        this.scheduleFlush(PAGE_RECORDING.retryMs);
+        return;
+      }
+      this.recorded.done(batch);
+      await this.patchRecording({
+        sent: state.sent + batch.length,
+        waiting: this.recorded.size,
+        error: null,
+      });
+    }
+  }
+
+  private async patchRecording(patch: Partial<PageRecordingState>) {
+    const state = await pageRecordingItem.getValue();
+    if (state) await pageRecordingItem.setValue({ ...state, ...patch });
   }
 
   private async session(): Promise<Session | null> {

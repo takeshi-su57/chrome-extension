@@ -1,3 +1,5 @@
+import type { RepairAnswer } from './page-replay';
+
 /** GraphQL endpoints of a LuckyPlans API server (the be repo). */
 export function graphqlHttpUrl(serverUrl: string): string {
   return new URL('/graphql', serverUrl).toString();
@@ -273,4 +275,264 @@ export async function reportBrowserShareCommand(
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
   await graphqlCall(serverUrl, accessToken, REPORT_BROWSER_SHARE_COMMAND, { input }, fetchImpl);
+}
+
+// ── Browser recording (be modules/browser-recording) ────────────────────────
+
+/** The element a recorded event was about (page-agent.ts RecordedTarget). */
+export interface BrowserRecordingTargetInput {
+  ref?: string | null;
+  kind: string;
+  type?: string | null;
+  tag?: string | null;
+  role?: string | null;
+  name?: string | null;
+  label?: string | null;
+  placeholder?: string | null;
+  text?: string | null;
+  href?: string | null;
+  formLabel?: string | null;
+  context?: string | null;
+  ordinal?: number | null;
+  matches?: number | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserRecordingEventInput {
+  /** This extension's id for the event: the server stores it once. */
+  key: string;
+  /** click, type, select, press, submit, navigate or note. */
+  kind: string;
+  at: string;
+  url?: string | null;
+  title?: string | null;
+  pageId?: string | null;
+  target?: BrowserRecordingTargetInput | null;
+  value?: string | null;
+  redacted?: boolean | null;
+}
+
+export interface BrowserRecordingStarted {
+  id: string;
+  title: string;
+  startedAt: string;
+}
+
+const START_BROWSER_RECORDING = /* GraphQL */ `
+  mutation StartBrowserRecording($input: StartBrowserRecordingInput!) {
+    startBrowserRecording(input: $input) {
+      id
+      title
+      startedAt
+    }
+  }
+`;
+
+/** Starts a recording of what the person does on the shared page. */
+export async function startBrowserRecording(
+  serverUrl: string,
+  accessToken: string,
+  input: { title?: string | null; extensionVersion?: string | null },
+  fetchImpl: typeof fetch = fetch,
+): Promise<BrowserRecordingStarted> {
+  const data = await graphqlCall<{ startBrowserRecording: BrowserRecordingStarted }>(
+    serverUrl,
+    accessToken,
+    START_BROWSER_RECORDING,
+    { input },
+    fetchImpl,
+  );
+  return data.startBrowserRecording;
+}
+
+const APPEND_BROWSER_RECORDING_EVENTS = /* GraphQL */ `
+  mutation AppendBrowserRecordingEvents($input: AppendBrowserRecordingEventsInput!) {
+    appendBrowserRecordingEvents(input: $input)
+  }
+`;
+
+/** Sends recorded events, in order. Sending the same ones again is harmless. */
+export async function appendBrowserRecordingEvents(
+  serverUrl: string,
+  accessToken: string,
+  input: { recordingId: string; events: BrowserRecordingEventInput[] },
+  fetchImpl: typeof fetch = fetch,
+): Promise<number> {
+  const data = await graphqlCall<{ appendBrowserRecordingEvents: number }>(
+    serverUrl,
+    accessToken,
+    APPEND_BROWSER_RECORDING_EVENTS,
+    { input },
+    fetchImpl,
+  );
+  return data.appendBrowserRecordingEvents;
+}
+
+const STOP_BROWSER_RECORDING = /* GraphQL */ `
+  mutation StopBrowserRecording($id: String!) {
+    stopBrowserRecording(id: $id)
+  }
+`;
+
+export async function stopBrowserRecording(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  await graphqlCall(serverUrl, accessToken, STOP_BROWSER_RECORDING, { id }, fetchImpl);
+}
+
+const BROWSER_REPLAY_PLAN = /* GraphQL */ `
+  query BrowserReplayPlan($id: String!) {
+    browserReplayPlan(id: $id) {
+      id
+      title
+      workflowVersionId
+      repairMode
+      steps {
+        index
+        kind
+        summary
+        value
+        expectUrl
+        expectChecked
+        optional
+        target {
+          kind
+          type
+          name
+          label
+          placeholder
+          text
+          href
+          formLabel
+          context
+          ordinal
+          matches
+        }
+      }
+    }
+  }
+`;
+
+/** The steps of a running replay of the caller's own. What comes back is checked by `cleanPlan`. */
+export async function browserReplayPlan(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<unknown> {
+  const data = await graphqlCall<{ browserReplayPlan: unknown }>(
+    serverUrl,
+    accessToken,
+    BROWSER_REPLAY_PLAN,
+    { id },
+    fetchImpl,
+  );
+  return data.browserReplayPlan;
+}
+
+const REPORT_BROWSER_REPLAY = /* GraphQL */ `
+  mutation ReportBrowserReplay($input: ReportBrowserReplayInput!) {
+    reportBrowserReplay(input: $input)
+  }
+`;
+
+/** What came of a replay step. False: the replay is over on the server (stop here). */
+export async function reportBrowserReplay(
+  serverUrl: string,
+  accessToken: string,
+  input: { id: string; index: number; state: string; message: string | null },
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const data = await graphqlCall<{ reportBrowserReplay: boolean }>(
+    serverUrl,
+    accessToken,
+    REPORT_BROWSER_REPLAY,
+    { input },
+    fetchImpl,
+  );
+  return data.reportBrowserReplay;
+}
+
+const REPAIR_FIELDS = /* GraphQL */ `
+  status
+  decision
+  reason
+  needsConfirm
+  step {
+    target {
+      kind
+      type
+      name
+      label
+      placeholder
+      text
+      href
+      formLabel
+      context
+      ordinal
+      matches
+    }
+  }
+`;
+
+const REQUEST_BROWSER_REPLAY_REPAIR = /* GraphQL */ `
+  mutation RequestBrowserReplayRepair($input: BrowserReplayRepairInput!) {
+    requestBrowserReplayRepair(input: $input) {
+      ${REPAIR_FIELDS}
+    }
+  }
+`;
+
+/** A step of a workflow run did not find its element: may the workflow analyst look? */
+export async function requestBrowserReplayRepair(
+  serverUrl: string,
+  accessToken: string,
+  input: { id: string; index: number; message: string | null },
+  fetchImpl: typeof fetch = fetch,
+): Promise<RepairAnswer> {
+  const data = await graphqlCall<{ requestBrowserReplayRepair: RepairAnswer }>(
+    serverUrl,
+    accessToken,
+    REQUEST_BROWSER_REPLAY_REPAIR,
+    { input },
+    fetchImpl,
+  );
+  return data.requestBrowserReplayRepair;
+}
+
+const BROWSER_REPLAY_REPAIR = /* GraphQL */ `
+  query BrowserReplayRepair($id: String!, $index: Int!) {
+    browserReplayRepair(id: $id, index: $index) {
+      ${REPAIR_FIELDS}
+    }
+  }
+`;
+
+/** Where the question about a step stands. */
+export async function browserReplayRepair(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  index: number,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RepairAnswer> {
+  const data = await graphqlCall<{ browserReplayRepair: RepairAnswer }>(
+    serverUrl,
+    accessToken,
+    BROWSER_REPLAY_REPAIR,
+    { id, index },
+    fetchImpl,
+  );
+  return data.browserReplayRepair;
+}
+
+/** The server closed the recording (or never had it): sending more is pointless. */
+export function isRecordingClosed(message: string): boolean {
+  return /recording is closed|No such recording|at most \d+ events: stop/.test(message);
 }
