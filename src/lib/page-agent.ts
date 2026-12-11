@@ -44,7 +44,7 @@
 
 import { sameShape } from './page-replay';
 
-export const PAGE_AGENT_VERSION = 4;
+export const PAGE_AGENT_VERSION = 5;
 
 export const PAGE_LIMITS = {
   maxElements: 400,
@@ -1175,7 +1175,8 @@ export function createPageAgent(
         (el) => !labelOf(el, kind) && clean(el.getAttribute('placeholder')) === target.placeholder,
       );
     } else {
-      same = ofKind.filter((el) => !labelOf(el, kind) && nameOf(el) === target.name);
+      // Described by its name only: what it reads differs from visit to visit.
+      same = ofKind.filter((el) => nameOf(el) === target.name);
     }
     if (!same.length) return `No ${named} on the page`;
     if (same.length === 1 && same[0]) return same[0];

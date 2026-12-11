@@ -274,6 +274,7 @@ async function closeLostReplay() {
       status: 'stopped',
       message: 'The extension restarted during the replay',
       waitingForYou: false,
+      ask: null,
       endedAt: new Date().toISOString(),
     });
 }

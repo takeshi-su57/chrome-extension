@@ -36,7 +36,9 @@ const plans = new Map();
 /** Replays the stand-in server has ended (stopped, failed or done). */
 const over = new Set();
 /** What the stand-in server saw. */
-const seen = { publishes: [], answers: [], reports: [], planned: [], invalid: [] };
+const seen = { publishes: [], answers: [], reports: [], planned: [], invalid: [], repairs: [] };
+/** What the stand-in analyst answers about a step, by replay id. */
+const repairs = new Map();
 let nextId = 1;
 
 const FORM = `<!doctype html><title>New issue</title>
@@ -78,8 +80,15 @@ const step = (kind, summary, more = {}) => ({
   ...more,
 });
 /** Tells the extension to run a replay and waits for its answer to the command. */
-const start = async (id, steps) => {
-  plans.set(id, { id, title: `Plan ${id}`, steps: steps.map((s, index) => ({ index, ...s })) });
+const start = async (id, steps, more = {}) => {
+  plans.set(id, {
+    id,
+    title: `Plan ${id}`,
+    workflowVersionId: null,
+    repairMode: 'off',
+    ...more,
+    steps: steps.map((s, index) => ({ index, optional: false, ...s })),
+  });
   const commandId = `c${String(nextId++)}`;
   queue.push({
     id: commandId,
@@ -149,6 +158,20 @@ before(async () => {
       } else if (query.includes('reportBrowserShareCommand')) {
         seen.answers.push(variables.input);
         data = { reportBrowserShareCommand: true };
+      } else if (query.includes('requestBrowserReplayRepair')) {
+        // Asked: the page as it is now was sent first, and the answer comes later.
+        seen.repairs.push({ ...variables.input, publishes: seen.publishes.length });
+        data = {
+          requestBrowserReplayRepair: {
+            status: 'pending',
+            decision: null,
+            reason: null,
+            needsConfirm: false,
+            step: null,
+          },
+        };
+      } else if (query.includes('browserReplayRepair')) {
+        data = { browserReplayRepair: repairs.get(variables.id) };
       } else if (query.includes('browserReplayPlan')) {
         seen.planned.push(variables.id);
         data = { browserReplayPlan: plans.get(variables.id) };
@@ -158,7 +181,8 @@ before(async () => {
         if (!wasOver) seen.reports.push(report);
         const last = plans.get(report.id).steps.length - 1;
         if (['failed', 'stopped'].includes(report.state)) over.add(report.id);
-        if (report.state === 'done' && report.index === last) over.add(report.id);
+        if (['done', 'skipped'].includes(report.state) && report.index === last)
+          over.add(report.id);
         data = { reportBrowserReplay: !over.has(report.id) };
       }
       res.end(JSON.stringify({ data }));
@@ -331,6 +355,68 @@ test('a step whose element is not there fails the replay, and nothing after it r
   assert.deepEqual(reportsOf('missing').at(-1), [1, 'failed', 'No button “Merge” on the page']);
   assert.ok(!reportsOf('missing').some(([index]) => index === 2));
   assert.equal(await page.title(), 'New issue');
+});
+
+test('a workflow run skips an optional step and takes the analyst’s element for one that moved', async () => {
+  repairs.set('workflow', {
+    status: 'ready',
+    decision: 'use',
+    reason: 'Merge is called Create here',
+    needsConfirm: false,
+    // Only the element is taken from this: the action stays the recorded click.
+    step: { target: { ...target('button', 'Create'), selector: 'a[href="/done"]' } },
+  });
+  const publishedBefore = seen.publishes.length;
+  const answer = await start(
+    'workflow',
+    [
+      step('open', 'Open the form', { value: `${origin}/` }),
+      step('click', 'Click Dismiss', { target: target('button', 'Dismiss'), optional: true }),
+      step('type', 'Type the title', {
+        target: target('input', 'Title'),
+        value: 'From a workflow',
+      }),
+      step('click', 'Click Merge', { target: target('button', 'Merge') }),
+    ],
+    { workflowVersionId: 'v1', repairMode: 'auto' },
+  );
+  assert.equal(answer.ok, true);
+  const state = await ended('workflow');
+  assert.equal(state.status, 'done', state.message);
+  const reports = reportsOf('workflow');
+  assert.deepEqual(
+    reports.find(([index, stepState]) => index === 1 && stepState !== 'running'),
+    [1, 'skipped', 'Skipped (optional): No button “Dismiss” on the page'],
+  );
+  assert.deepEqual(
+    seen.repairs.map(({ id, index, message }) => [id, index, message]),
+    [['workflow', 3, 'No button “Merge” on the page']],
+  );
+  assert.ok(seen.repairs[0].publishes > publishedBefore);
+  assert.ok(
+    reports.some(([index, , message]) => index === 3 && message === 'Asking the workflow analyst'),
+  );
+  assert.match(
+    reports.at(-1)[2],
+    /^With the analyst’s help \(Merge is called Create here\): Clicked/,
+  );
+  assert.equal(reports.at(-1)[1], 'done');
+  assert.equal(await page.title(), 'Created: From a workflow');
+});
+
+test('without the analyst’s leave a workflow run fails like a replay', async () => {
+  repairs.set('strict', repairs.get('workflow'));
+  await start(
+    'strict',
+    [
+      step('open', 'Open the form', { value: `${origin}/` }),
+      step('click', 'Click Merge', { target: target('button', 'Merge') }),
+    ],
+    { workflowVersionId: 'v1', repairMode: 'off' },
+  );
+  const state = await ended('strict');
+  assert.equal(state.status, 'failed');
+  assert.ok(!seen.repairs.some((asked) => asked.id === 'strict'));
 });
 
 test('turning page control off stops a replay', async () => {

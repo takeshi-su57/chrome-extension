@@ -27,6 +27,11 @@ export const PAGE_REPLAY = {
   heartbeatMs: 60_000,
   /** Between two steps: the page reacts to one before the next. */
   stepGapMs: 700,
+  /** How long an optional step looks for its element before it is skipped. */
+  optionalMs: 5_000,
+  /** How long the workflow analyst has to answer about a step that did not fit. */
+  repairMs: 4 * 60_000,
+  repairPollMs: 3_000,
 } as const;
 
 /** The command type that starts a replay; its `value` is the replay's id. */
@@ -63,12 +68,32 @@ export interface ReplayStep {
   expectUrl: string | null;
   /** Check: what a checkbox or radio button is after the step. */
   expectChecked: boolean | null;
+  /** A workflow step that is skipped, not failed, when its element is not on the page. */
+  optional: boolean;
 }
 
 export interface ReplayPlan {
   id: string;
   title: string;
   steps: ReplayStep[];
+  /**
+   * A workflow run whose agent lets the workflow analyst (a model on the
+   * server) be asked when a step's element is not found.
+   */
+  repair: boolean;
+}
+
+/** What the server says about a step the analyst was asked about. */
+export interface RepairAnswer {
+  /** none (the analyst is not asked), pending, ready or failed. */
+  status: string;
+  /** ready: use (try `step`), skip (leave the step out) or stop. */
+  decision: string | null;
+  reason: string | null;
+  /** use: the same step, acting on the element the analyst chose. Unchecked: see `cleanRepairStep`. */
+  step: unknown;
+  /** The person agrees in the side panel before anything is done with it. */
+  needsConfirm: boolean;
 }
 
 export type ReplayStatus = 'running' | 'done' | 'failed' | 'stopped';
@@ -83,6 +108,8 @@ export interface PageReplayState {
   summary: string | null;
   /** The step is the person's to do: the replay waits for them. */
   waitingForYou: boolean;
+  /** A question for the person (the analyst's suggestion): Continue agrees. */
+  ask: string | null;
   status: ReplayStatus;
   message: string | null;
   startedAt: string;
@@ -157,7 +184,13 @@ function cleanTarget(raw: unknown): ReplayTarget | null {
  * every text cut to size, nothing else taken over.
  */
 export function cleanPlan(raw: unknown): ReplayPlan | string {
-  const from = (raw ?? {}) as { id?: unknown; title?: unknown; steps?: unknown };
+  const from = (raw ?? {}) as {
+    id?: unknown;
+    title?: unknown;
+    steps?: unknown;
+    workflowVersionId?: unknown;
+    repairMode?: unknown;
+  };
   const id = text(from.id, 100);
   if (!id || !Array.isArray(from.steps)) return 'The server sent no plan for this replay';
   if (!from.steps.length) return 'This replay has no steps';
@@ -185,8 +218,37 @@ export function cleanPlan(raw: unknown): ReplayPlan | string {
       value: kind === 'type' ? (value ?? '') : value,
       expectUrl: isWebAddress(expectUrl) ? expectUrl : null,
       expectChecked: typeof item.expectChecked === 'boolean' ? item.expectChecked : null,
+      // The first step is where the replay begins: never skipped.
+      optional: index > 0 && kind !== 'open' && item.optional === true,
     });
   }
   if (steps[0]?.kind !== 'open') return 'This replay does not begin by opening an address';
-  return { id, title: text(from.title, PAGE_REPLAY.maxTextChars) ?? 'Recording', steps };
+  return {
+    id,
+    title: text(from.title, PAGE_REPLAY.maxTextChars) ?? 'Recording',
+    steps,
+    repair:
+      typeof from.workflowVersionId === 'string' &&
+      (from.repairMode === 'confirm' || from.repairMode === 'auto'),
+  };
+}
+
+/**
+ * The step to try instead of one whose element was not found, from the
+ * server's answer: the same action and value as the original, on another
+ * element. Only the element's description is taken from the answer, so the
+ * analyst can never change what is typed or turn a click into something else.
+ */
+export function cleanRepairStep(original: ReplayStep, raw: unknown): ReplayStep | null {
+  const target = cleanTarget((raw as { target?: unknown } | null)?.target);
+  if (!target || original.kind === 'open' || original.kind === 'manual') return null;
+  return { ...original, target, optional: false };
+}
+
+/** How a replay step's element is named to the person. */
+export function targetWords(target: ReplayTarget | null): string {
+  if (!target) return 'the page';
+  const reads = target.label ?? target.text ?? target.placeholder ?? target.name;
+  const kind = target.kind === 'other' ? 'element' : target.kind;
+  return reads ? `${kind} “${reads}”` : kind;
 }

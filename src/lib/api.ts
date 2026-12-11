@@ -1,3 +1,5 @@
+import type { RepairAnswer } from './page-replay';
+
 /** GraphQL endpoints of a LuckyPlans API server (the be repo). */
 export function graphqlHttpUrl(serverUrl: string): string {
   return new URL('/graphql', serverUrl).toString();
@@ -389,6 +391,8 @@ const BROWSER_REPLAY_PLAN = /* GraphQL */ `
     browserReplayPlan(id: $id) {
       id
       title
+      workflowVersionId
+      repairMode
       steps {
         index
         kind
@@ -396,6 +400,7 @@ const BROWSER_REPLAY_PLAN = /* GraphQL */ `
         value
         expectUrl
         expectChecked
+        optional
         target {
           kind
           type
@@ -452,6 +457,79 @@ export async function reportBrowserReplay(
     fetchImpl,
   );
   return data.reportBrowserReplay;
+}
+
+const REPAIR_FIELDS = /* GraphQL */ `
+  status
+  decision
+  reason
+  needsConfirm
+  step {
+    target {
+      kind
+      type
+      name
+      label
+      placeholder
+      text
+      href
+      formLabel
+      context
+      ordinal
+      matches
+    }
+  }
+`;
+
+const REQUEST_BROWSER_REPLAY_REPAIR = /* GraphQL */ `
+  mutation RequestBrowserReplayRepair($input: BrowserReplayRepairInput!) {
+    requestBrowserReplayRepair(input: $input) {
+      ${REPAIR_FIELDS}
+    }
+  }
+`;
+
+/** A step of a workflow run did not find its element: may the workflow analyst look? */
+export async function requestBrowserReplayRepair(
+  serverUrl: string,
+  accessToken: string,
+  input: { id: string; index: number; message: string | null },
+  fetchImpl: typeof fetch = fetch,
+): Promise<RepairAnswer> {
+  const data = await graphqlCall<{ requestBrowserReplayRepair: RepairAnswer }>(
+    serverUrl,
+    accessToken,
+    REQUEST_BROWSER_REPLAY_REPAIR,
+    { input },
+    fetchImpl,
+  );
+  return data.requestBrowserReplayRepair;
+}
+
+const BROWSER_REPLAY_REPAIR = /* GraphQL */ `
+  query BrowserReplayRepair($id: String!, $index: Int!) {
+    browserReplayRepair(id: $id, index: $index) {
+      ${REPAIR_FIELDS}
+    }
+  }
+`;
+
+/** Where the question about a step stands. */
+export async function browserReplayRepair(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  index: number,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RepairAnswer> {
+  const data = await graphqlCall<{ browserReplayRepair: RepairAnswer }>(
+    serverUrl,
+    accessToken,
+    BROWSER_REPLAY_REPAIR,
+    { id, index },
+    fetchImpl,
+  );
+  return data.browserReplayRepair;
 }
 
 /** The server closed the recording (or never had it): sending more is pointless. */

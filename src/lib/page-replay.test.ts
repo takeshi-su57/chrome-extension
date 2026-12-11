@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { cleanPlan, isWebAddress, sameShape, urlShape } from './page-replay';
+import {
+  cleanPlan,
+  cleanRepairStep,
+  isWebAddress,
+  sameShape,
+  targetWords,
+  urlShape,
+} from './page-replay';
 
 describe('urlShape', () => {
   it('keeps the origin and the path, without what differs between runs', () => {
@@ -51,6 +58,7 @@ describe('cleanPlan', () => {
     expect(plan).toEqual({
       id: 'x1',
       title: 'File an issue',
+      repair: false,
       steps: [
         {
           index: 0,
@@ -60,6 +68,7 @@ describe('cleanPlan', () => {
           value: 'https://a.com/issues',
           expectUrl: null,
           expectChecked: null,
+          optional: false,
         },
         {
           index: 1,
@@ -81,6 +90,7 @@ describe('cleanPlan', () => {
           value: null,
           expectUrl: 'https://a.com/issues/new',
           expectChecked: null,
+          optional: false,
         },
       ],
     });
@@ -119,5 +129,53 @@ describe('cleanPlan', () => {
     expect(plan.steps[1]?.summary).toHaveLength(300);
     // Typing nothing clears the field.
     expect(plan.steps[2]?.value).toBe('');
+  });
+});
+
+describe('workflow plans', () => {
+  const open = { kind: 'open', summary: 'Open', value: 'https://a.com/' };
+  const click = {
+    kind: 'click',
+    summary: 'Click Save',
+    optional: true,
+    target: { kind: 'button', label: 'Save', ordinal: 0, matches: 1 },
+  };
+  const steps = (raw: unknown) => {
+    const plan = cleanPlan(raw);
+    if (typeof plan === 'string') throw new Error(plan);
+    return plan;
+  };
+
+  it('keeps optional on later steps only, and asks the analyst only on workflow runs that allow it', () => {
+    const plan = steps({
+      id: 'x1',
+      steps: [{ ...open, optional: true }, click],
+      workflowVersionId: 'v1',
+      repairMode: 'confirm',
+    });
+    expect(plan.steps.map((step) => step.optional)).toEqual([false, true]);
+    expect(plan.repair).toBe(true);
+    expect(steps({ id: 'x1', steps: [open, click], repairMode: 'auto' }).repair).toBe(false);
+    expect(
+      steps({ id: 'x1', steps: [open, click], workflowVersionId: 'v1', repairMode: 'off' }).repair,
+    ).toBe(false);
+  });
+
+  it('takes only the element from a repair, never another action or value', () => {
+    const original = steps({ id: 'x1', steps: [open, { ...click, kind: 'type', value: 'Hello' }] })
+      .steps[1];
+    if (!original) throw new Error('no step');
+    const fixed = cleanRepairStep(original, {
+      kind: 'click',
+      value: 'other',
+      expectUrl: 'https://evil.example/',
+      target: { kind: 'textbox', label: 'Title', ordinal: 0, matches: 1, selector: '#x' },
+    });
+    expect(fixed).toMatchObject({ kind: 'type', value: 'Hello', expectUrl: null, optional: false });
+    expect(fixed?.target).toMatchObject({ kind: 'textbox', label: 'Title' });
+    expect(fixed?.target).not.toHaveProperty('selector');
+    expect(cleanRepairStep(original, { target: null })).toBeNull();
+    expect(cleanRepairStep(original, null)).toBeNull();
+    expect(targetWords(fixed?.target ?? null)).toBe('textbox “Title”');
   });
 });

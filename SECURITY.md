@@ -251,6 +251,41 @@ confirming each step, so it is narrower than page control in who and what.
   themselves during a manual step, the steps recorded after it may no longer
   fit the page, and the replay fails there.
 
+### Workflow runs (a replay of what was learned from several recordings)
+
+A workflow of one of the person's own browser agents (be
+`docs/browser-agents.md`) reaches the extension as the same kind of plan,
+through the same command, and runs under everything above: whose and where,
+consent, what a plan is, navigation, every guard of page control. The values
+of its parameters are filled in on the server, so the extension sees plain
+steps. Two things differ from replaying one recording.
+
+- **Optional steps.** A step the workflow marks optional (it was in some of
+  the recordings only) is looked for during 5 seconds and skipped when its
+  element is not there. The first step is never optional.
+- **Asking the workflow analyst.** Only when the agent's owner set its
+  repairs to "confirm" or "auto", and only for a step whose element was not
+  found. The extension publishes the page as it is now (the same capture
+  sharing sends) and asks the server; the server puts the step and the list
+  of the page's elements to a model (the workflow analyst, a role chat on a
+  research node), at most three times in a run. What comes back is one of:
+  use another element, leave the step out, or stop.
+  - The extension takes **only the element's description** from the answer
+    (`cleanRepairStep`): the action and the value stay those of the workflow
+    step. The analyst cannot make it type something else, open an address,
+    or turn a click into typing. No selector, HTML or code is taken.
+  - The element is then found and acted on like any recorded one, under every
+    guard above, **once**. A failure after the advice fails the run.
+  - With "confirm" (the default) the side panel shows what the analyst
+    suggests and why, and nothing is done until the person presses
+    **Continue**; **Stop replay** refuses it. With "auto" it is done at once,
+    and shown in the step's outcome ("With the analyst's help …").
+  - No answer within four minutes, or any answer the extension cannot use,
+    fails the step as before.
+- What this adds to what leaves the browser: nothing new in kind. The page's
+  elements (labels, never values) already go to the server while sharing is
+  on; during a repair the server shows them to the model.
+
 ## Secrets
 
 - Never commit tokens. Build-time values come from `WXT_*` env vars, and

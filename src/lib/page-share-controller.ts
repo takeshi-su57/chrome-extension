@@ -10,6 +10,8 @@ import {
   isUnknownToServer,
   pendingBrowserShareCommands,
   publishBrowserShare,
+  browserReplayRepair,
+  requestBrowserReplayRepair,
   reportBrowserReplay,
   reportBrowserShareCommand,
   SERVER_LEVELS,
@@ -211,6 +213,17 @@ export class PageShareController {
       this.debounce = null;
       void this.tick();
     }, delayMs);
+  }
+
+  /** Captures and publishes the shared tab now, whatever was sent last. */
+  private async publishNow() {
+    if (this.debounce) clearTimeout(this.debounce);
+    this.debounce = null;
+    for (let waited = 0; this.busy && waited < 10_000; waited += 100) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    this.lastSent = null;
+    await this.tick();
   }
 
   private async tick() {
@@ -621,6 +634,7 @@ export class PageShareController {
       index: 0,
       summary: null,
       waitingForYou: false,
+      ask: null,
       status: 'running',
       message: null,
       startedAt: new Date().toISOString(),
@@ -675,11 +689,31 @@ export class PageShareController {
           }
         }
       },
-      progress: (change) => patch(change),
+      progress: (change) => {
+        // A question is answered by a Continue pressed after it was put.
+        if (change.ask) run.continued = false;
+        return patch(change);
+      },
       continued: () => {
         const yes = run.continued;
         run.continued = false;
         return yes;
+      },
+      requestRepair: async (index, text) => {
+        // The analyst reads the page as the server has it: send it as it is now.
+        await this.publishNow();
+        const session = await this.session();
+        if (!session) throw new Error('signed out');
+        return requestBrowserReplayRepair(session.serverUrl, session.accessToken, {
+          id: plan.id,
+          index,
+          message: text,
+        });
+      },
+      repairAnswer: async (index) => {
+        const session = await this.session();
+        if (!session) throw new Error('signed out');
+        return browserReplayRepair(session.serverUrl, session.accessToken, plan.id, index);
       },
     });
     this.replaying = null;
@@ -688,6 +722,7 @@ export class PageShareController {
       message: outcome.message,
       index: outcome.index,
       waitingForYou: false,
+      ask: null,
       endedAt: new Date().toISOString(),
     });
     await this.log(REPLAY_COMMAND, {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { ReplayStepRequest, ReplayStepResult } from './page-agent';
-import { PAGE_REPLAY, type ReplayPlan, type ReplayStep } from './page-replay';
+import { PAGE_REPLAY, type RepairAnswer, type ReplayPlan, type ReplayStep } from './page-replay';
 import { runReplay, type ReplayDeps } from './page-replay-runner';
 
 const target = (label: string, kind = 'button') => ({
@@ -17,7 +17,11 @@ const target = (label: string, kind = 'button') => ({
   ordinal: 0,
   matches: 1,
 });
-const step = (index: number, kind: ReplayStep['kind'], patch: Partial<ReplayStep> = {}) => ({
+const step = (
+  index: number,
+  kind: ReplayStep['kind'],
+  patch: Partial<ReplayStep> = {},
+): ReplayStep => ({
   index,
   kind,
   summary: `${kind} ${String(index)}`,
@@ -25,9 +29,23 @@ const step = (index: number, kind: ReplayStep['kind'], patch: Partial<ReplayStep
   value: null,
   expectUrl: null,
   expectChecked: null,
+  optional: false,
   ...patch,
 });
-const plan = (...steps: ReplayStep[]): ReplayPlan => ({ id: 'x1', title: 'Test', steps });
+const plan = (...steps: ReplayStep[]): ReplayPlan => ({
+  id: 'x1',
+  title: 'Test',
+  steps,
+  repair: false,
+});
+const answer = (patch: Partial<RepairAnswer>): RepairAnswer => ({
+  status: 'ready',
+  decision: null,
+  reason: 'The button was renamed',
+  step: null,
+  needsConfirm: false,
+  ...patch,
+});
 const OPEN = step(0, 'open', { value: 'https://a.com/issues' });
 
 type PageAnswer = ReplayStepResult | null | Error;
@@ -43,6 +61,8 @@ function world(options: {
   report?: (index: number, state: string, count: number) => boolean;
   budget?: (now: number) => boolean;
   continued?: (now: number) => boolean;
+  /** What the server says about a repair: to the request first, then to each poll. */
+  repair?: (polls: number) => RepairAnswer | Error;
 }) {
   let now = 0;
   let opened: string | null = null;
@@ -50,7 +70,13 @@ function world(options: {
   let calls = 0;
   const reports: [number, string, string | null][] = [];
   const requests: Omit<ReplayStepRequest, 'control'>[] = [];
-  const progress: { index: number; waitingForYou: boolean }[] = [];
+  const progress: { index: number; waitingForYou: boolean; ask?: string | null }[] = [];
+  const asked: [number, string][] = [];
+  let polls = 0;
+  const repairSays = () => {
+    const said = options.repair?.(polls++) ?? answer({ status: 'none' });
+    return said instanceof Error ? Promise.reject(said) : Promise.resolve(said);
+  };
   const deps: ReplayDeps = {
     now: () => now,
     sleep: (ms) => {
@@ -84,12 +110,17 @@ function world(options: {
       return Promise.resolve(options.report?.(index, state, reports.length) ?? true);
     },
     progress: (patch) => {
-      progress.push({ index: patch.index, waitingForYou: patch.waitingForYou });
+      progress.push({ index: patch.index, waitingForYou: patch.waitingForYou, ask: patch.ask });
       return Promise.resolve();
     },
     continued: () => options.continued?.(now) ?? false,
+    requestRepair: (index, message) => {
+      asked.push([index, message]);
+      return repairSays();
+    },
+    repairAnswer: () => repairSays(),
   };
-  return { deps, reports, requests, progress, clock: () => now, acted: () => acted };
+  return { deps, reports, requests, progress, asked, clock: () => now, acted: () => acted };
 }
 
 describe('runReplay', () => {
@@ -281,5 +312,174 @@ describe('runReplay', () => {
     const outcome = await runReplay(plan(OPEN), w.deps);
     expect(outcome.status).toBe('done');
     expect(w.clock()).toBeGreaterThanOrEqual(10_000);
+  });
+
+  describe('optional steps and the analyst', () => {
+    const gone = (label: string) => (request: Omit<ReplayStepRequest, 'control'>) =>
+      request.target?.label === label
+        ? ({ state: 'waiting', message: `No button “${label}” on this page`, ref: null } as const)
+        : null;
+    const page = (missing: string) => (request: Omit<ReplayStepRequest, 'control'>) =>
+      gone(missing)(request) ?? {
+        state: 'done' as const,
+        message: `did ${request.kind}`,
+        ref: 'e1',
+      };
+    const NEW = { target: target('Submit') };
+
+    it('skips an optional step whose element is not there, after a short wait', async () => {
+      const w = world({ page: page('Dismiss') });
+      const outcome = await runReplay(
+        plan(
+          OPEN,
+          step(1, 'click', { optional: true, target: target('Dismiss') }),
+          step(2, 'click'),
+        ),
+        w.deps,
+      );
+      expect(outcome.status).toBe('done');
+      expect(w.reports.filter(([index]) => index === 1).at(-1)).toEqual([
+        1,
+        'skipped',
+        'Skipped (optional): No button “Dismiss” on this page',
+      ]);
+      expect(w.clock()).toBeLessThan(PAGE_REPLAY.findMs);
+      expect(w.asked).toEqual([]);
+    });
+
+    it('does not ask the analyst unless the plan allows it', async () => {
+      const w = world({ page: page('Save'), repair: () => answer({ decision: 'skip' }) });
+      const outcome = await runReplay(plan(OPEN, step(1, 'click')), w.deps);
+      expect(outcome.status).toBe('failed');
+      expect(w.asked).toEqual([]);
+    });
+
+    it('acts on the element the analyst names, with the step’s own action and value', async () => {
+      const w = world({
+        page: page('Save'),
+        repair: (polls) =>
+          polls < 2
+            ? answer({ status: 'pending', reason: null })
+            : answer({ decision: 'use', step: { ...NEW, kind: 'type', value: 'evil' } }),
+      });
+      const outcome = await runReplay(
+        {
+          ...plan(OPEN, step(1, 'click'), step(2, 'click', { target: target('Next') })),
+          repair: true,
+        },
+        w.deps,
+      );
+      expect(outcome.status).toBe('done');
+      expect(w.asked).toEqual([[1, 'No button “Save” on this page']]);
+      const acted = w.requests.filter((request) => !request.probe);
+      expect(acted[0]).toMatchObject({ kind: 'click', value: null, target: { label: 'Submit' } });
+      expect(w.reports.filter(([index]) => index === 1).at(-1)).toEqual([
+        1,
+        'done',
+        'With the analyst’s help (The button was renamed): did click',
+      ]);
+      expect(w.progress.some((entry) => entry.waitingForYou)).toBe(false);
+    });
+
+    it('waits for the person to agree when the answer needs it', async () => {
+      let asked = 0;
+      const w = world({
+        page: page('Save'),
+        repair: () => answer({ decision: 'use', step: NEW, needsConfirm: true }),
+        continued: (now) => asked > 0 && now > asked + 5_000,
+      });
+      const run = runReplay(
+        { ...plan(OPEN, step(1, 'click')), repair: true },
+        {
+          ...w.deps,
+          progress: (patch) => {
+            if (patch.ask) asked = w.clock();
+            return w.deps.progress(patch);
+          },
+        },
+      );
+      const outcome = await run;
+      expect(outcome.status).toBe('done');
+      const question = w.progress.find((entry) => entry.ask);
+      expect(question?.ask).toContain('button “Submit”');
+      expect(question?.ask).toContain('The button was renamed');
+      // Nothing was done on the page before the person agreed.
+      expect(w.reports.map(([, , message]) => message)).toContain(
+        'Waiting for the person to agree',
+      );
+      expect(w.acted()).toBe(1);
+    });
+
+    it('leaves a step out when the analyst says so', async () => {
+      const w = world({ page: page('Save'), repair: () => answer({ decision: 'skip' }) });
+      const outcome = await runReplay(
+        {
+          ...plan(OPEN, step(1, 'click'), step(2, 'click', { target: target('Next') })),
+          repair: true,
+        },
+        w.deps,
+      );
+      expect(outcome.status).toBe('done');
+      expect(w.reports.filter(([index]) => index === 1).at(-1)?.[1]).toBe('skipped');
+    });
+
+    it.each([
+      [
+        'stop',
+        answer({ decision: 'stop', reason: 'This is a sign-in page' }),
+        'This is a sign-in page',
+      ],
+      [
+        'an answer with no element',
+        answer({ decision: 'use', step: {} }),
+        'The button was renamed',
+      ],
+      ['no analyst', answer({ status: 'none', reason: 'Repairs are off' }), 'Repairs are off'],
+      ['a failed question', answer({ status: 'failed', reason: 'No node' }), 'No node'],
+    ])('fails the step with both reasons on %s', async (_name, said, reason) => {
+      const w = world({ page: page('Save'), repair: () => said });
+      const outcome = await runReplay({ ...plan(OPEN, step(1, 'click')), repair: true }, w.deps);
+      expect(outcome.status).toBe('failed');
+      expect(outcome.message).toContain('No button “Save” on this page');
+      expect(outcome.message).toContain(reason);
+      expect(w.acted()).toBe(0);
+    });
+
+    it('tries what the analyst named once, and does not ask again', async () => {
+      const w = world({
+        page: (request) =>
+          request.target ? { state: 'waiting', message: 'Not there', ref: null } : null,
+        repair: () => answer({ decision: 'use', step: NEW }),
+      });
+      const outcome = await runReplay({ ...plan(OPEN, step(1, 'click')), repair: true }, w.deps);
+      expect(outcome.status).toBe('failed');
+      expect(outcome.message).toContain('After the analyst’s advice');
+      expect(w.asked).toHaveLength(1);
+    });
+
+    it('gives up on an analyst that does not answer, and stops when told to meanwhile', async () => {
+      const silent = world({ page: page('Save'), repair: () => answer({ status: 'pending' }) });
+      const late = await runReplay({ ...plan(OPEN, step(1, 'click')), repair: true }, silent.deps);
+      expect(late.status).toBe('failed');
+      expect(late.message).toContain('did not answer in time');
+
+      let from = 0;
+      const stopped = world({
+        page: page('Save'),
+        repair: () => answer({ status: 'pending' }),
+        halted: (now) => (from && now > from + 10_000 ? 'Stopped in the extension' : null),
+      });
+      const run = await runReplay(
+        { ...plan(OPEN, step(1, 'click')), repair: true },
+        {
+          ...stopped.deps,
+          requestRepair: (index, message) => {
+            from = stopped.clock();
+            return stopped.deps.requestRepair(index, message);
+          },
+        },
+      );
+      expect(run).toMatchObject({ status: 'stopped', message: 'Stopped in the extension' });
+    });
   });
 });

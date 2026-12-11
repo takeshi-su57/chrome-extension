@@ -57,8 +57,9 @@ export function ReplayPanel() {
       {running && replay.summary ? <p className="mt-1 text-neutral-500">{replay.summary}</p> : null}
       {running && replay.waitingForYou ? (
         <p className="mt-1 text-amber-600">
-          This step is yours: do it on the page (secrets are never typed for you), then press
-          Continue.
+          {replay.ask
+            ? `${replay.ask}. Press Continue to agree, or Stop replay.`
+            : 'This step is yours: do it on the page (secrets are never typed for you), then press Continue.'}
         </p>
       ) : null}
       {!running && replay.message ? (
