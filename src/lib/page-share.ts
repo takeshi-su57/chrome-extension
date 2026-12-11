@@ -1,4 +1,11 @@
-import type { BrowserSnapshotInput, BrowserTabInput, PublishBrowserShareInput } from './api';
+import type {
+  BrowserShareCommand,
+  BrowserSnapshotInput,
+  BrowserTabInput,
+  PublishBrowserShareInput,
+  ServerLevel,
+} from './api';
+import { CONTROL_ACTIONS, type PageActionRequest } from './page-agent';
 
 /**
  * Page sharing, the pure parts (no browser APIs here, so they are unit
@@ -182,7 +189,9 @@ export function buildPublish({
   problem,
   snapshot,
   lastSent,
+  controlAllowed = false,
 }: {
+  controlAllowed?: boolean;
   version: string;
   tabs: BrowserTabInput[];
   shared: { tabId: number } | null;
@@ -195,6 +204,7 @@ export function buildPublish({
     extensionVersion: version,
     sharedTabId: shared?.tabId ?? null,
     problem,
+    controlAllowed,
     tabs,
   };
   if (!snapshot) return { input, sent: lastSent };
@@ -205,25 +215,54 @@ export function buildPublish({
     snapshot.text,
     JSON.stringify(snapshot.elements ?? null),
     snapshot.highlightedRef ?? '',
+    snapshot.pageId ?? '',
+    `${String(snapshot.scrollX ?? 0)},${String(snapshot.scrollY ?? 0)}`,
   );
   if (print !== lastSent) input.snapshot = snapshot;
   return { input, sent: print };
 }
 
-/** The capture as a server before page elements takes it. */
-export function withoutElements(input: PublishBrowserShareInput): PublishBrowserShareInput {
-  if (!input.snapshot) return input;
+/**
+ * The publish as a server of that level takes it: one before page control
+ * gets no control fields, one before page elements no elements either.
+ */
+export function forServer(
+  input: PublishBrowserShareInput,
+  level: ServerLevel,
+): PublishBrowserShareInput {
+  if (level === 'control') return input;
+  const out = { ...input };
+  delete out.controlAllowed;
+  if (!input.snapshot) return out;
   const snapshot = { ...input.snapshot };
-  delete snapshot.elements;
-  delete snapshot.elementsTruncated;
-  delete snapshot.highlightedRef;
-  return { ...input, snapshot };
+  delete snapshot.pageId;
+  delete snapshot.scrollX;
+  delete snapshot.scrollY;
+  if (level === 'legacy') {
+    delete snapshot.elements;
+    delete snapshot.elementsTruncated;
+    delete snapshot.highlightedRef;
+  } else if (snapshot.elements) {
+    snapshot.elements = snapshot.elements
+      .filter((e) => e.kind !== 'other')
+      .map((e) => {
+        const element = { ...e };
+        delete element.disabled;
+        return element;
+      });
+  }
+  return { ...out, snapshot };
 }
 
 /** Command ids already acted on: a command arrives by push and by poll, and runs once. */
 export class SeenCommands {
-  private readonly ids: string[] = [];
-  constructor(private readonly max = 100) {}
+  private ids: string[];
+  constructor(
+    private readonly max = 100,
+    initial: string[] = [],
+  ) {
+    this.ids = initial.slice(-max);
+  }
 
   /** True the first time an id is seen. A command without an id (older server) always runs. */
   first(id: string | null | undefined): boolean {
@@ -231,6 +270,71 @@ export class SeenCommands {
     if (this.ids.includes(id)) return false;
     this.ids.push(id);
     if (this.ids.length > this.max) this.ids.shift();
+    return true;
+  }
+
+  /** Ids seen before a worker restart (kept in storage.session) count too. */
+  remember(ids: string[]) {
+    this.ids = [...new Set([...ids, ...this.ids])].slice(-this.max);
+  }
+
+  list(): string[] {
+    return [...this.ids];
+  }
+}
+
+export const PAGE_CONTROL = {
+  /** A command older than this is not run: it was meant for a page as it was then. */
+  maxCommandAgeMs: 60_000,
+  /** Clicks, typed texts, selections and key presses in any one minute. */
+  maxActionsPerMinute: 20,
+  logEntries: 20,
+} as const;
+
+/** True for commands that change the page (click, type, select, press). */
+export function isControlCommand(type: string): boolean {
+  return (CONTROL_ACTIONS as readonly string[]).includes(type);
+}
+
+/** False for a command made too long ago (by the server's clock; a skewed clock errs to "fresh"). */
+export function isFreshCommand(
+  command: Pick<BrowserShareCommand, 'issuedAt'>,
+  now: number,
+): boolean {
+  const issued = Date.parse(command.issuedAt);
+  return Number.isNaN(issued) || now - issued <= PAGE_CONTROL.maxCommandAgeMs;
+}
+
+/** What the page agent is asked to do for a command. `control`: the switch is on. */
+export function actionRequest(command: BrowserShareCommand, control: boolean): PageActionRequest {
+  return {
+    action: command.type,
+    control,
+    pageId: command.pageId ?? null,
+    ref: command.ref ?? null,
+    x: command.x ?? null,
+    y: command.y ?? null,
+    targetText: command.targetText ?? null,
+    scrollX: command.scrollX ?? null,
+    scrollY: command.scrollY ?? null,
+    value: command.value ?? null,
+    expect: command.expect ?? null,
+  };
+}
+
+/** At most `max` actions in any `windowMs`. */
+export class ActionBudget {
+  private times: number[] = [];
+  constructor(
+    private readonly max: number = PAGE_CONTROL.maxActionsPerMinute,
+    private readonly windowMs = 60_000,
+  ) {}
+
+  /** Takes one action from the budget; false when it is spent. */
+  take(now: number): boolean {
+    this.times = this.times.filter((t) => now - t < this.windowMs);
+    if (this.times.length >= this.max) return false;
+    this.times.push(now);
     return true;
   }
 }

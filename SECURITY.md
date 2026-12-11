@@ -8,8 +8,9 @@ is a lot of power, so these rules hold from the first commit.
 - Ask for the least. The manifest grants only `storage`, `sidePanel`,
   `alarms` (the 5-minute self-update check for unpacked installs),
   `nativeMessaging` (the Windows "Update now" helper), `scripting` (page
-  sharing reads the shared tab's text and element list, and outlines an
-  element; it does nothing without host access)
+  sharing reads the shared tab's text and element list, outlines an element
+  and, with "Allow page control" on, clicks and types; it does nothing
+  without host access)
   and the LuckyPlans server origin. Nothing else is granted on install.
 - `<all_urls>` is optional host access, requested only when the user turns on
   "Share pages" (see Page sharing below).
@@ -69,34 +70,86 @@ is a lot of power, so these rules hold from the first commit.
   app's Extension zone and to the admin's page assistant chat. Turning the
   switch off (or signing out) sends one final "stopped" message, and the
   server forgets the capture.
-- The server can send four commands, for an admin in the web app or for the
-  admin's page assistant: "share this tab" (switches to that tab), "pause"
-  (turns the switch off), "highlight" (outlines one listed element) and
-  "clear highlight". They come over the signed-in WebSocket and, in case that
-  is down, are asked for with every publish; each runs once and is answered
-  (done, or why not). They are ignored while the switch is off: nobody but
-  the user can turn sharing on. An unknown command is refused.
+- The server can send commands, for an admin in the web app or for the
+  admin's page assistant. They come over the signed-in WebSocket and, in case
+  that is down, are asked for with every publish. Each runs once (ids are
+  kept across a worker restart), one at a time, and is answered (done, or why
+  not). A command made more than a minute ago is not run. An unknown command
+  is refused. All are ignored while the switch is off: nobody but the user can
+  turn sharing on.
+  - **Looking** (while sharing is on): "share this tab", "pause", "highlight",
+    "clear highlight", "scroll".
+  - **Acting** (only while "Allow page control" is on too; see Page control
+    below): "click", "type", "select", "press".
 - The text read from the page is data only: it is sent as text, never run or
   rendered as HTML by the extension.
 
 ### Page elements and highlighting
 
-- `src/lib/page-dom.ts` runs in the shared tab's top frame (isolated world).
-  It lists forms, fields, buttons and links: kind, input type, name or id,
+- `src/lib/page-agent.ts` is the only code that runs in a shared page. The
+  background injects the built `page-agent.js` into the shared tab's top frame
+  (isolated world: the page's own scripts cannot see or call it) before each
+  capture and command.
+- It lists forms, fields, buttons and links: kind, input type, name or id,
   label, placeholder, the form it belongs to, position and size, and whether
-  it is rendered. **Field values are never read**, and hidden inputs are
-  skipped (their names are often tokens'). Cross-origin frames and closed
-  shadow roots are not listed.
+  it is rendered and enabled. **Field values are never sent**, and hidden
+  inputs are skipped (their names are often tokens'). Cross-origin frames and
+  closed shadow roots are not listed.
 - Each listed element gets a ref (`e12`) that exists only in that page's
-  isolated world and dies with the document. "highlight" carries only such a
-  ref: the server and the page assistant cannot send a selector, HTML, CSS or
-  code, and the extension looks up nothing but refs it issued.
+  isolated world. Each document gets a random page id, sent with the capture;
+  a command made for another document (the page reloaded) is refused.
+- A command names its element in one of three ways, and no other: a ref the
+  agent issued, a point of the viewport (as picked on the screenshot; refused
+  if the page scrolled since), or text the page shows (refused unless exactly
+  one place shows it). **The server and the page assistant cannot send a
+  selector, HTML, CSS or code.**
 - Highlighting changes three inline style properties of that one element
   (outline, outline offset, box shadow), marks it with
   `data-luckyplans-highlight`, and scrolls it into view. The previous values
-  are put back when the outline moves or is cleared. The person at the
-  browser sees the outline on their page; so does the next screenshot.
-- Nothing is clicked, typed, focused or submitted. There is no command for it.
+  are put back when the outline moves or is cleared.
+
+### Page control (click, type, select, press)
+
+Clicking and typing in someone's browser is the most this extension can do,
+so every layer has its own check.
+
+- **Consent.** A second switch, "Allow page control", off by default, shown
+  only while sharing is on. Only the person at the browser can turn it on
+  (stored in `storage.local` as `pageControl`); it is turned off whenever
+  sharing stops, including an admin's "pause". The server is told whether it
+  is on, and refuses control commands while it is off; the extension checks
+  again, and so does the page agent.
+- **Who can ask.** Admins, through the web app. The page assistant reads
+  pages written by strangers, so it cannot act: it can only _suggest_ a click,
+  text, selection or key press, which an admin confirms with a button showing
+  exactly what will be done. That is enforced by the server (be
+  `docs/browser-share.md`), not by this extension.
+- **What is never done**, whatever the server sends:
+  - nothing is typed into a password field, a field whose `autocomplete` is a
+    card, password or one-time-code token, or a field whose name, id, label
+    or placeholder reads like a secret (password, seed, recovery, private
+    key, CVV, card number, OTP, PIN);
+  - text that looks like a private key (64 hex characters) or a recovery
+    phrase (12 to 24 short lowercase words) is not typed anywhere;
+  - hidden, disabled and read-only elements are not acted on, nor one that
+    something else covers (a dialog on top), nor one whose label is no longer
+    the one the request was made for (a button that now says "Confirm
+    payment");
+  - file inputs, and keys other than Enter, Escape and the arrows;
+  - more than 20 actions in a minute.
+- **How.** Scripted DOM events and the page's own editor
+  (`execCommand('insertText')`, falling back to setting the value and firing
+  `input`/`change`). No `debugger` permission: the events are not "trusted",
+  so a site that insists on real input ignores them. Wallet extensions'
+  pop-ups are other extensions' pages, which Chrome does not let this one
+  touch: a transaction can be prepared on a page but not signed.
+- **Seen and recorded.** Each action shows a notice on the page for a few
+  seconds ("LuckyPlans · Clicked “Create account”"), outlines the element,
+  and is listed in the side panel ("Done on your page", last 20, memory only).
+  Typed text is never written to the notice, the log or the answer to the
+  server: only its length.
+- Nothing navigates, opens, downloads or uploads by command. A click can
+  follow a link, as a person's would.
 
 ## Secrets
 

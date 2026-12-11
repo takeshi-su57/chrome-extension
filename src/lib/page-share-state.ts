@@ -6,6 +6,39 @@ export const pageSharingItem = storage.defineItem<boolean>('local:pageSharing', 
   version: 1,
 });
 
+/**
+ * The side panel's "Allow page control" switch: an admin (or the page
+ * assistant, once an admin confirms) may click, type, select and press keys
+ * on the shared page. Only the person at this browser turns it on; it goes
+ * off whenever sharing stops.
+ */
+export const pageControlItem = storage.defineItem<boolean>('local:pageControl', {
+  fallback: false,
+  version: 1,
+});
+
+/** One thing done on the shared page on request, as the side panel lists it. */
+export interface PageControlLogEntry {
+  at: string;
+  /** click, type, select, press. */
+  type: string;
+  ok: boolean;
+  /** What was done or why not. Typed text is never kept: only its length. */
+  message: string;
+  url: string | null;
+}
+
+/** The last actions on this device (memory only: cleared when the browser closes). */
+export const pageControlLogItem = storage.defineItem<PageControlLogEntry[]>(
+  'session:pageControlLog',
+  { fallback: [] },
+);
+
+/** Ids of commands already run: a worker restart must not run one twice. */
+export const seenCommandsItem = storage.defineItem<string[]>('session:seenCommands', {
+  fallback: [],
+});
+
 /** What the side panel shows while sharing. Memory only (storage.session). */
 export interface PageShareStatus {
   on: boolean;
