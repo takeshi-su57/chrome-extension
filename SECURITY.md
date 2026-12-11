@@ -8,7 +8,8 @@ is a lot of power, so these rules hold from the first commit.
 - Ask for the least. The manifest grants only `storage`, `sidePanel`,
   `alarms` (the 5-minute self-update check for unpacked installs),
   `nativeMessaging` (the Windows "Update now" helper), `scripting` (page
-  sharing reads the shared tab's text; it does nothing without host access)
+  sharing reads the shared tab's text and element list, and outlines an
+  element; it does nothing without host access)
   and the LuckyPlans server origin. Nothing else is granted on install.
 - `<all_urls>` is optional host access, requested only when the user turns on
   "Share pages" (see Page sharing below).
@@ -51,7 +52,8 @@ is a lot of power, so these rules hold from the first commit.
   change, the background sends to the signed-in LuckyPlans server: the open
   tabs of normal windows (title, address, favicon address), and for the
   shared tab a JPEG screenshot of its visible part and its text (`document.body.innerText`, at most 200,000
-  characters). The screenshot and text are sent only when they changed.
+  characters) and a list of its forms, fields, buttons and links (at most
+  400; see "Page elements" below). They are sent only when they changed.
   Nothing is captured or sent while the switch is off.
 - The shared tab is the last tab the user switched to, or picked in the web
   app, that is not LuckyPlans itself (`luckyplans.xyz`, or a local build's
@@ -67,11 +69,34 @@ is a lot of power, so these rules hold from the first commit.
   app's Extension zone and to the admin's page assistant chat. Turning the
   switch off (or signing out) sends one final "stopped" message, and the
   server forgets the capture.
-- The web app can send two commands over the signed-in WebSocket: "share
-  this tab" (switches to that tab) and "pause" (turns the switch off). They
-  are ignored while the switch is off: the web app cannot turn sharing on.
+- The server can send four commands, for an admin in the web app or for the
+  admin's page assistant: "share this tab" (switches to that tab), "pause"
+  (turns the switch off), "highlight" (outlines one listed element) and
+  "clear highlight". They come over the signed-in WebSocket and, in case that
+  is down, are asked for with every publish; each runs once and is answered
+  (done, or why not). They are ignored while the switch is off: nobody but
+  the user can turn sharing on. An unknown command is refused.
 - The text read from the page is data only: it is sent as text, never run or
   rendered as HTML by the extension.
+
+### Page elements and highlighting
+
+- `src/lib/page-dom.ts` runs in the shared tab's top frame (isolated world).
+  It lists forms, fields, buttons and links: kind, input type, name or id,
+  label, placeholder, the form it belongs to, position and size, and whether
+  it is rendered. **Field values are never read**, and hidden inputs are
+  skipped (their names are often tokens'). Cross-origin frames and closed
+  shadow roots are not listed.
+- Each listed element gets a ref (`e12`) that exists only in that page's
+  isolated world and dies with the document. "highlight" carries only such a
+  ref: the server and the page assistant cannot send a selector, HTML, CSS or
+  code, and the extension looks up nothing but refs it issued.
+- Highlighting changes three inline style properties of that one element
+  (outline, outline offset, box shadow), marks it with
+  `data-luckyplans-highlight`, and scrolls it into view. The previous values
+  are put back when the outline moves or is cleared. The person at the
+  browser sees the outline on their page; so does the next screenshot.
+- Nothing is clicked, typed, focused or submitted. There is no command for it.
 
 ## Secrets
 

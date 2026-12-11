@@ -10,8 +10,10 @@ import {
   isLuckyPlansApp,
   pickSharedTab,
   restrictedReason,
+  SeenCommands,
   stopPublish,
   toTabInputs,
+  withoutElements,
   type TabLike,
 } from './page-share';
 
@@ -225,5 +227,78 @@ describe('chooseSharedTab', () => {
 
   it('shares LuckyPlans itself when the web app asked for it by name', () => {
     expect(chooseSharedTab([app], 10, 9).shared?.id).toBe(9);
+  });
+});
+
+describe('page elements in a publish', () => {
+  const element = {
+    ref: 'e1',
+    kind: 'input',
+    x: 1,
+    y: 2,
+    width: 3,
+    height: 4,
+    visible: true,
+  };
+  const snapshot: BrowserSnapshotInput = {
+    tabId: 1,
+    url: 'https://example.com/',
+    title: 'T',
+    screenshot: 'data:image/jpeg;base64,AAAA',
+    text: 'hello',
+    textTruncated: false,
+    viewportWidth: 800,
+    viewportHeight: 600,
+    elements: [element],
+    elementsTruncated: false,
+    highlightedRef: null,
+  };
+  const publish = (snap: BrowserSnapshotInput, lastSent: string | null) =>
+    buildPublish({
+      version: '1.0.0',
+      tabs: [],
+      shared: { tabId: 1 },
+      problem: null,
+      snapshot: snap,
+      lastSent,
+    });
+
+  it('sends the capture again when an element moved or the outline changed', () => {
+    const first = publish(snapshot, null);
+    expect(first.input.snapshot?.elements).toHaveLength(1);
+    expect(publish(snapshot, first.sent).input.snapshot).toBeUndefined();
+    const moved = { ...snapshot, elements: [{ ...element, y: 50 }] };
+    expect(publish(moved, first.sent).input.snapshot).toBeDefined();
+    const outlined = { ...snapshot, highlightedRef: 'e1' };
+    expect(publish(outlined, first.sent).input.snapshot).toBeDefined();
+  });
+
+  it('drops the element fields for a server that does not know them', () => {
+    const { input } = publish(snapshot, null);
+    const old = withoutElements(input);
+    expect(old.snapshot).toEqual({
+      tabId: 1,
+      url: 'https://example.com/',
+      title: 'T',
+      screenshot: 'data:image/jpeg;base64,AAAA',
+      text: 'hello',
+      textTruncated: false,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    expect(withoutElements(stopPublish('1.0.0'))).toEqual(stopPublish('1.0.0'));
+  });
+});
+
+describe('SeenCommands', () => {
+  it('lets each command id through once; a command without an id always runs', () => {
+    const seen = new SeenCommands(2);
+    expect(seen.first('a')).toBe(true);
+    expect(seen.first('a')).toBe(false);
+    expect(seen.first(null)).toBe(true);
+    expect(seen.first(undefined)).toBe(true);
+    expect(seen.first('b')).toBe(true);
+    expect(seen.first('c')).toBe(true); // 'a' falls out of the window
+    expect(seen.first('b')).toBe(false);
   });
 });
