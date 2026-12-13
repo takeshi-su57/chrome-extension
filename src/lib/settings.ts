@@ -33,3 +33,18 @@ export function originPattern(origin: string): string {
   const { protocol, hostname } = new URL(origin);
   return `${protocol}//${hostname}/*`;
 }
+
+/**
+ * Where the LuckyPlans web app's agents page is for this server, or null
+ * when it is not known (a server of your own): the side panel links there.
+ */
+export function agentsPageUrl(serverUrl: string): string | null {
+  try {
+    const { hostname } = new URL(serverUrl);
+    return hostname === 'luckyplans.xyz' || hostname.endsWith('.luckyplans.xyz')
+      ? 'https://app.luckyplans.xyz/extension/agents'
+      : null;
+  } catch {
+    return null;
+  }
+}

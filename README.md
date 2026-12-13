@@ -23,6 +23,28 @@ The LuckyPlans platform in the browser. Later it will be the platform's eyes
   does one step at a time, shows each, reads the fields you named, and waits
   for your Continue before anything that submits, sends, pays or deletes.
 
+## The side panel
+
+Top to bottom, in the order a person needs it:
+
+1. **Header**: whether the extension reaches LuckyPlans (Connected, Signed
+   out, Offline). When the server does not answer, a card says so first.
+2. **Your agent is working** (only while something runs, or just ended):
+   the step, why it is there, and Continue / Not this one / Stop. The card
+   turns amber when it waits for you.
+3. **This browser**: one line that says what LuckyPlans may do here (Off;
+   can see; Ready), the two switches that decide it, "Share pages" and
+   "Allow page control", each with what it does in a line, and a link to the
+   agents page of the web app. What exactly is sent is a fold away.
+4. **Done on your page**: what was clicked and typed on request.
+5. **Show a task by doing it**: recording, folded away until wanted. Telling
+   an agent in the web app is the main way to teach it; a recording is the
+   other way.
+6. **Connection, account and version**: the server, sign-out, updates and
+   the live status stream, folded away.
+
+Signed out, it says what the extension is in four lines and offers sign-in.
+
 What sharing, page control, recording and replay send, and what they never do:
 [SECURITY.md](SECURITY.md).
 

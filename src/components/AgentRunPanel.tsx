@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 
+import { Card } from '@/components/ui';
 import { sendMessage, type ActionResponse } from '@/lib/messaging';
 import type { PageAgentRunState } from '@/lib/page-agent-run';
 import { pageAgentRunItem } from '@/lib/page-share-state';
@@ -48,16 +49,20 @@ export function AgentRunPanel() {
   }
 
   return (
-    <div className="mt-3 border-t border-neutral-200 pt-3 dark:border-neutral-800">
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-medium">Agent</span>
+    <Card
+      title={running ? 'Your agent is working' : 'Your agent'}
+      tone={running && run.waitingForYou ? 'attention' : undefined}
+      aside={
         <span className={running ? 'text-amber-600' : 'text-neutral-500'} role="status">
           {running
-            ? `${DOING[run.doing]} · step ${String(run.steps)}`
+            ? run.waitingForYou
+              ? 'Waiting for you'
+              : `${DOING[run.doing]} · step ${String(run.steps)}`
             : (ENDED[run.status] ?? run.status)}
         </span>
-      </div>
-      {running && run.title ? <p className="mt-1">{run.title}</p> : null}
+      }
+    >
+      {running && run.title ? <p className="text-sm">{run.title}</p> : null}
       {running && run.purpose ? <p className="mt-1 text-neutral-500">{run.purpose}</p> : null}
       {running && run.doing === 'resting' && run.restUntil ? (
         <p className="mt-1 text-neutral-500">
@@ -65,7 +70,9 @@ export function AgentRunPanel() {
         </p>
       ) : null}
       {running && run.waitingForYou ? (
-        <p className="mt-1 text-amber-600">{run.ask ?? 'This step is yours.'}</p>
+        <p className="mt-1 text-sm font-medium text-amber-700 dark:text-amber-400">
+          {run.ask ?? 'This step is yours.'}
+        </p>
       ) : null}
       {!running && run.message ? (
         <p className={`mt-1 ${run.status === 'failed' ? 'text-red-500' : 'text-neutral-500'}`}>
@@ -113,6 +120,6 @@ export function AgentRunPanel() {
         </button>
       )}
       {message ? <p className="mt-1 text-red-500">{message}</p> : null}
-    </div>
+    </Card>
   );
 }

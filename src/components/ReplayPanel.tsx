@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 
+import { Card } from '@/components/ui';
 import { sendMessage, type ActionResponse } from '@/lib/messaging';
 import type { PageReplayState } from '@/lib/page-replay';
 import { pageReplayItem } from '@/lib/page-share-state';
@@ -42,16 +43,20 @@ export function ReplayPanel() {
   }
 
   return (
-    <div className="mt-3 border-t border-neutral-200 pt-3 dark:border-neutral-800">
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-medium">Replay</span>
+    <Card
+      title={running ? 'A workflow is running' : 'Last workflow run'}
+      tone={running && replay.waitingForYou ? 'attention' : undefined}
+      aside={
         <span className={running ? 'text-amber-600' : 'text-neutral-500'} role="status">
           {running
-            ? `Step ${String(replay.index + 1)} of ${String(replay.total)}`
+            ? replay.waitingForYou
+              ? 'Waiting for you'
+              : `Step ${String(replay.index + 1)} of ${String(replay.total)}`
             : (ENDED[replay.status] ?? replay.status)}
         </span>
-      </div>
-      <p className="mt-1 truncate" title={replay.title}>
+      }
+    >
+      <p className="truncate text-sm" title={replay.title}>
         {replay.title}
       </p>
       {running && replay.summary ? <p className="mt-1 text-neutral-500">{replay.summary}</p> : null}
@@ -98,6 +103,6 @@ export function ReplayPanel() {
         </button>
       )}
       {message ? <p className="mt-1 text-red-500">{message}</p> : null}
-    </div>
+    </Card>
   );
 }
