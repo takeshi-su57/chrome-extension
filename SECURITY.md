@@ -156,6 +156,36 @@ so every layer has its own check.
   recording opened (next section but one). A click can follow a link, as a
   person's would.
 
+### Seen while it acts
+
+Whatever acts on the page on request (page control, a replay, a workflow
+run) is shown to the person at the browser as it happens, so nothing on
+their page moves without them seeing what and why.
+
+- **A drawn cursor.** Before a click, typed text, a selection or a key
+  press, a cursor drawn by the extension travels to the element along a
+  curve, with a caption next to it: what is about to be done, or the reason
+  the server gave. A ring shows where it acted. It is a picture on the page:
+  the person's own pointer is never moved or captured, the cursor and its
+  parts never take a click (`pointer-events: none`), and it fades after six
+  seconds without an action.
+- **A person's pace.** The page scrolls smoothly to the element, the cursor
+  takes about as long as a hand would for the distance, rests, and text is
+  typed key by key (`PAGE_PACE` in `page-agent.ts`; a long text in at most
+  160 strokes). Times vary a little, as a hand's do. With the limit of 20
+  actions a minute, a site is never worked faster than by hand.
+- **What the pace is for.** For the person watching, and to be gentle on the
+  site. It is not a disguise: the events are still scripted
+  (`isTrusted: false`), no `debugger` is used, and nothing is done to look
+  like a person to a site that checks. On a site whose terms forbid
+  automation, the answer is not to automate it.
+- **No guard is loosened.** Every check of page control runs before anything
+  is shown (a refusal shows nothing) and again after the cursor arrived,
+  since the page may have changed meanwhile; then the action is the same
+  one `act` does.
+- A tab nobody is looking at is not animated (the cursor is put where it
+  goes), and the first action after a page loads comes in from the edge.
+
 ### Recording (what the person themselves does)
 
 Sharing shows a page; recording also keeps what its owner does on it, so it

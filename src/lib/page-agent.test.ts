@@ -369,14 +369,15 @@ describe('selecting and pressing keys', () => {
 });
 
 describe('installing', () => {
-  it('keeps one agent per page, and is called by name from the background', () => {
+  it('keeps one agent per page, and is called by name from the background', async () => {
     delete (globalThis as { __luckyplansAgent?: unknown }).__luckyplansAgent;
     expect(() => callPageAgent('extract', null)).toThrow(/not installed/);
     const first = installPageAgent();
     expect(installPageAgent()).toBe(first);
     const capture = callPageAgent('extract', null) as { pageId: string };
     expect(capture.pageId).toBe(first.extract().pageId);
-    const result = callPageAgent('act', { action: 'clear-highlight', control: false });
+    // Actions are shown to the person as they happen, so the answer comes when they are over.
+    const result = await callPageAgent('act', { action: 'clear-highlight', control: false });
     expect(result).toEqual({ ok: true, message: null, ref: null });
     // Chrome sends only this function's source: it must not lean on the module.
     expect(callPageAgent.toString()).not.toMatch(/PAGE_|__vite|import\(/);

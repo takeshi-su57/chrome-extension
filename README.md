@@ -9,6 +9,9 @@ The LuckyPlans platform in the browser. Later it will be the platform's eyes
   with a counting index, until you press Stop,
 - share the open tabs and the current page with LuckyPlans admins, and let
   them outline, scroll and (when you allow it) click and type on it,
+- show you what is done on your page as it happens: a drawn cursor with a
+  caption travels to each element at a person's pace before anything is
+  clicked or typed,
 - record what you do on the shared page (clicks, typed text, chosen options,
   opened addresses, your notes), so a workflow can be learned from it,
 - replay one of your own recordings on the shared page, step by step, with
