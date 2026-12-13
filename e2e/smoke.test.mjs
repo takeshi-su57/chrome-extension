@@ -47,9 +47,11 @@ test('background service worker starts', () => {
   assert.match(extensionId, /^[a-p]{32}$/);
 });
 
-test('side panel renders the server card and sign-in form', async () => {
+test('side panel says what it is, offers sign-in, and keeps the server a fold away', async () => {
   const { page, errors } = await openPage('sidepanel.html');
   await page.waitForSelector('#email', { timeout: 10_000 });
+  assert.match(await page.evaluate(() => document.body.innerText), /What this is/);
+  await page.click('[data-fold="details"] summary');
   const text = await page.evaluate(() => document.body.innerText);
   assert.match(text, /Server/i);
   assert.match(text, /Version \d+\.\d+\.\d+/);

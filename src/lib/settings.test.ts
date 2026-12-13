@@ -1,7 +1,13 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { fakeBrowser } from 'wxt/testing/fake-browser';
 
-import { DEFAULT_SERVER_URL, normaliseServerUrl, originPattern, serverUrlItem } from './settings';
+import {
+  DEFAULT_SERVER_URL,
+  agentsPageUrl,
+  normaliseServerUrl,
+  originPattern,
+  serverUrlItem,
+} from './settings';
 
 describe('normaliseServerUrl', () => {
   it('keeps only the origin', () => {
@@ -35,5 +41,16 @@ describe('serverUrlItem', () => {
     expect(await serverUrlItem.getValue()).toBe(DEFAULT_SERVER_URL);
     await serverUrlItem.setValue('https://other.example');
     expect(await serverUrlItem.getValue()).toBe('https://other.example');
+  });
+});
+
+describe('agentsPageUrl', () => {
+  it('knows the web app of LuckyPlans servers, and of no other', () => {
+    expect(agentsPageUrl('https://v0.api.luckyplans.xyz')).toBe(
+      'https://app.luckyplans.xyz/extension/agents',
+    );
+    expect(agentsPageUrl('http://localhost:3000')).toBeNull();
+    expect(agentsPageUrl('https://notluckyplans.xyz')).toBeNull();
+    expect(agentsPageUrl('not a url')).toBeNull();
   });
 });

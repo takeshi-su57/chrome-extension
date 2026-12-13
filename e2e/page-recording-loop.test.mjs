@@ -179,7 +179,10 @@ test('nothing is recorded before the person starts', async () => {
 });
 
 test('Record in the side panel starts a recording, from where the person is', async () => {
-  await panel.waitForSelector('input[aria-label="Recording title"]');
+  // Recording is folded away until wanted: the person opens it.
+  await panel.waitForSelector('[data-fold="record"] summary');
+  await panel.click('[data-fold="record"] summary');
+  await panel.waitForSelector('input[aria-label="Recording title"]', { visible: true });
   await panel.type('input[aria-label="Recording title"]', 'Create an issue');
   await panel.click('button[type="submit"]');
   await waitFor('the recording to start', () => seen.started.length);

@@ -1,9 +1,7 @@
 import { useEffect, useState } from 'react';
 import { browser } from 'wxt/browser';
 
-import { RecordingPanel } from '@/components/RecordingPanel';
-import { AgentRunPanel } from '@/components/AgentRunPanel';
-import { ReplayPanel } from '@/components/ReplayPanel';
+import { Card, Fold, SwitchRow } from '@/components/ui';
 import {
   ALL_SITES,
   pageControlItem,
@@ -18,29 +16,37 @@ function timeOf(iso: string | null): string {
   return iso ? new Date(iso).toLocaleTimeString() : '—';
 }
 
-/** The "Share pages" switch and what is being shared. Shown only when signed in. */
-export function PageSharingCard() {
-  const [on, setOn] = useState(false);
+/** The two switches, read and kept in step with storage. */
+export function usePageSwitches() {
+  const [sharing, setSharing] = useState(false);
+  const [control, setControl] = useState(false);
+  useEffect(() => {
+    void pageSharingItem.getValue().then(setSharing);
+    void pageControlItem.getValue().then(setControl);
+    const unwatchSharing = pageSharingItem.watch(setSharing);
+    const unwatchControl = pageControlItem.watch(setControl);
+    return () => {
+      unwatchSharing();
+      unwatchControl();
+    };
+  }, []);
+  return { sharing, control };
+}
+
+/**
+ * "This browser": what LuckyPlans may do here, said in one line, and the two
+ * switches that decide it. "Share pages" lets LuckyPlans see the tab you are
+ * on; "Allow page control" lets an agent act on it. Shown only when signed
+ * in. What exactly is sent is a fold away.
+ */
+export function PageSharingCard({ agentsUrl }: { agentsUrl: string | null }) {
+  const { sharing: on, control } = usePageSwitches();
   const [status, setStatus] = useState<PageShareStatus | null>(null);
   const [message, setMessage] = useState<string | null>(null);
-  const [control, setControl] = useState(false);
-  const [log, setLog] = useState<PageControlLogEntry[]>([]);
 
   useEffect(() => {
-    void pageSharingItem.getValue().then(setOn);
     void pageShareStatusItem.getValue().then(setStatus);
-    const unwatchOn = pageSharingItem.watch(setOn);
-    const unwatchStatus = pageShareStatusItem.watch(setStatus);
-    void pageControlItem.getValue().then(setControl);
-    void pageControlLogItem.getValue().then(setLog);
-    const unwatchControl = pageControlItem.watch(setControl);
-    const unwatchLog = pageControlLogItem.watch(setLog);
-    return () => {
-      unwatchOn();
-      unwatchStatus();
-      unwatchControl();
-      unwatchLog();
-    };
+    return pageShareStatusItem.watch(setStatus);
   }, []);
 
   async function toggle() {
@@ -59,90 +65,116 @@ export function PageSharingCard() {
   }
 
   const problem = status?.error ?? status?.problem ?? null;
+  const ready = on && control;
+  const headline = ready
+    ? 'Ready. Your agents can work in this browser.'
+    : on
+      ? 'LuckyPlans can see the tab you are on. Agents cannot act on it yet.'
+      : 'Off. LuckyPlans sees nothing of this browser.';
 
   return (
-    <section className="rounded-lg border border-neutral-200 p-3 text-xs dark:border-neutral-800">
-      <div className="mb-2 flex items-center justify-between">
-        <h2 className="font-medium tracking-wide text-neutral-500 uppercase">Page sharing</h2>
-        <label className="flex cursor-pointer items-center gap-2">
-          <span>Share pages</span>
-          <input
-            type="checkbox"
-            role="switch"
-            aria-label="Share pages"
-            checked={on}
-            onChange={() => void toggle()}
-            className="accent-primary size-4"
-          />
-        </label>
+    <Card title="This browser">
+      <p className="mb-3 flex items-start gap-2 text-sm" data-ready={ready ? 'yes' : 'no'}>
+        <span
+          className={`mt-1.5 size-2 shrink-0 rounded-full ${ready ? 'bg-primary' : on ? 'bg-amber-500' : 'bg-neutral-400'}`}
+          aria-hidden
+        />
+        <span>{headline}</span>
+      </p>
+
+      <div className="flex flex-col gap-3">
+        <SwitchRow
+          label="Share pages"
+          hint="LuckyPlans sees the tab you are on: a screenshot, its text and its buttons and fields."
+          checked={on}
+          onChange={() => void toggle()}
+        />
+        <SwitchRow
+          label="Allow page control"
+          hint={
+            on
+              ? 'An agent may click and type on the shared tab. You see every step on the page.'
+              : 'Turn on Share pages first.'
+          }
+          checked={control}
+          disabled={!on}
+          warn
+          onChange={() => void pageControlItem.setValue(!control)}
+        />
       </div>
+
       {on ? (
-        <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1">
-          <dt className="text-neutral-500">Sharing</dt>
+        <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-2 gap-y-1 border-t border-neutral-200 pt-3 dark:border-neutral-800">
+          <dt className="text-neutral-500">Shared tab</dt>
           <dd className="truncate" title={status?.sharedUrl ?? undefined}>
             {status?.sharedTitle ?? '…'}
           </dd>
-          <dt className="text-neutral-500">Last capture</dt>
+          <dt className="text-neutral-500">Last sent</dt>
           <dd>{timeOf(status?.capturedAt ?? null)}</dd>
         </dl>
       ) : null}
       {on && problem ? <p className="mt-2 text-amber-600">{problem}</p> : null}
       {message ? <p className="mt-2 text-red-500">{message}</p> : null}
-      <p className="mt-2 text-neutral-500">
-        While on, the open tabs and, for the current tab, a screenshot, its text and a list of its
-        forms, fields, buttons and links (never what you typed in them) go to the LuckyPlans server,
-        where admins can see them. An admin or their page assistant can switch the shared tab,
-        scroll it and outline an element on your page.
-      </p>
-      {on ? (
-        <div className="mt-3 border-t border-neutral-200 pt-3 dark:border-neutral-800">
-          <label className="flex cursor-pointer items-center justify-between gap-2">
-            <span className="font-medium">Allow page control</span>
-            <input
-              type="checkbox"
-              role="switch"
-              aria-label="Allow page control"
-              checked={control}
-              onChange={() => void pageControlItem.setValue(!control)}
-              className="size-4 accent-amber-500"
-            />
-          </label>
-          <p className="mt-1 text-neutral-500">
-            While on, an admin can click, type, pick options and press keys on the shared page. The
-            page assistant can only suggest these; an admin confirms each one. Nothing is ever typed
-            into password, card or code fields. Each action shows a notice on the page and is listed
-            here. A replay of one of your own recordings, started by you in the web app, also runs
-            under this switch: it opens the recording's addresses in the shared tab and repeats your
-            steps. Turns off when sharing stops.
-          </p>
-          {control ? (
-            <p className="mt-1 text-amber-600">
-              Admins can act on the shared page now. Do not share a page where a wrong click costs
-              money.
-            </p>
-          ) : null}
-          {log.length ? (
-            <div className="mt-2">
-              <h3 className="font-medium text-neutral-500">Done on your page</h3>
-              <ul className="mt-1 max-h-40 space-y-1 overflow-y-auto">
-                {log.map((entry) => (
-                  <li key={`${entry.at}-${entry.message}`} className="flex gap-2">
-                    <span className="shrink-0 text-neutral-500 tabular-nums">
-                      {timeOf(entry.at)}
-                    </span>
-                    <span className={entry.ok ? '' : 'text-amber-600'}>
-                      {entry.ok ? entry.message : `Refused: ${entry.message}`}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-        </div>
+      {control ? (
+        <p className="mt-2 text-amber-600">
+          Admins and your agents can act on the shared tab now. Do not share a page where a wrong
+          click costs money.
+        </p>
       ) : null}
-      {on ? <ReplayPanel /> : null}
-      {on ? <AgentRunPanel /> : null}
-      {on ? <RecordingPanel /> : null}
-    </section>
+
+      {agentsUrl ? (
+        <a
+          href={agentsUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="bg-primary text-primary-foreground mt-3 block rounded-md px-3 py-2 text-center text-sm font-medium"
+        >
+          {ready ? 'Run or teach an agent in LuckyPlans' : 'Teach an agent in LuckyPlans'}
+        </a>
+      ) : null}
+
+      <div className="mt-3">
+        <Fold summary="What is shared, and what never is">
+          <p className="text-neutral-500">
+            While Share pages is on, the open tabs and, for the current tab, a screenshot, its text
+            and a list of its forms, fields, buttons and links (never what you typed in them) go to
+            the LuckyPlans server, where admins can see them. An admin or their page assistant can
+            switch the shared tab, scroll it and outline an element on your page.
+          </p>
+          <p className="mt-2 text-neutral-500">
+            While Allow page control is on, an admin can click, type, pick options and press keys on
+            the shared page. The page assistant can only suggest these; an admin confirms each one.
+            Nothing is ever typed into password, card or code fields. Each action shows a notice on
+            the page and is listed in this panel. Your agents&apos; workflows, and a replay of one
+            of your own recordings, also run under this switch, started by you in the web app. It
+            turns off when sharing stops.
+          </p>
+        </Fold>
+      </div>
+    </Card>
+  );
+}
+
+/** What was done on the shared page on request, newest first. Shown only when there is something. */
+export function PageControlLog() {
+  const [log, setLog] = useState<PageControlLogEntry[]>([]);
+  useEffect(() => {
+    void pageControlLogItem.getValue().then(setLog);
+    return pageControlLogItem.watch(setLog);
+  }, []);
+  if (!log.length) return null;
+  return (
+    <Card title="Done on your page">
+      <ul className="max-h-40 space-y-1 overflow-y-auto">
+        {log.map((entry) => (
+          <li key={`${entry.at}-${entry.message}`} className="flex gap-2">
+            <span className="shrink-0 text-neutral-500 tabular-nums">{timeOf(entry.at)}</span>
+            <span className={entry.ok ? '' : 'text-amber-600'}>
+              {entry.ok ? entry.message : `Refused: ${entry.message}`}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </Card>
   );
 }
