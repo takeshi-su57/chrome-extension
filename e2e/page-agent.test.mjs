@@ -282,3 +282,65 @@ test('a reloaded page is another page: its refs and page id mean nothing there',
   );
   assert.deepEqual(await heard(), []);
 });
+
+test('shown as it happens: a drawn cursor travels there, text is typed key by key, the page glides', async () => {
+  const capture = await extract();
+  const paced = (request) =>
+    page.evaluate(
+      async (r) => {
+        const started = performance.now();
+        const seen = [];
+        // Where the cursor is, while it travels.
+        const watch = setInterval(() => {
+          const cursor = document.querySelector('[data-luckyplans-cursor]');
+          if (cursor) seen.push(cursor.style.transform);
+        }, 30);
+        const result = await globalThis.__luckyplansAgent.actPaced(r);
+        clearInterval(watch);
+        const cursor = document.querySelector('[data-luckyplans-cursor]');
+        return {
+          result,
+          ms: performance.now() - started,
+          places: new Set(seen).size,
+          caption: cursor?.textContent ?? null,
+          // What a click at the cursor would reach: the page, never the cursor.
+          under: (() => {
+            const at = /translate\(([\d.-]+)px, ([\d.-]+)px\)/.exec(cursor?.style.transform ?? '');
+            const top = at ? document.elementFromPoint(Number(at[1]), Number(at[2])) : null;
+            return top?.name || top?.id || top?.tagName || null;
+          })(),
+        };
+      },
+      { control: true, ...request },
+    );
+
+  const typed = await paced({
+    action: 'type',
+    ref: named(capture, 'email').ref,
+    value: 'ann@example.com',
+  });
+  assert.equal(typed.result.message, 'Typed 15 characters into “Work email”');
+  assert.equal(await page.$eval('[name=email]', (el) => el.value), 'ann@example.com');
+  assert.equal(typed.caption, 'LuckyPlans · Typing into “Work email”');
+  assert.equal(typed.under, 'email');
+  // The cursor was seen in several places on its way, and it all took a person's time.
+  assert.ok(typed.places >= 5, `cursor seen in ${String(typed.places)} places`);
+  assert.ok(typed.ms > 1_000, `took ${String(Math.round(typed.ms))} ms`);
+  const inputs = (await heard()).filter((entry) => entry === 'input:email').length;
+  assert.equal(inputs, 15);
+  assert.equal((await heard()).filter((entry) => entry === 'change:email').length, 1);
+
+  // An element far below: the page glides to it before the cursor goes there.
+  const far = await paced({ action: 'click', targetText: 'Far away' });
+  assert.equal(far.result.ok, true, far.result.message);
+  assert.equal(far.under, 'far');
+  assert.ok(await page.evaluate(() => scrollY > 2_000));
+  assert.equal((await heard()).filter((entry) => entry === 'click:far').length, 1);
+
+  // A secret is refused before anything is shown going to it.
+  await page.evaluate(() => document.querySelector('[data-luckyplans-cursor]')?.remove());
+  const secret = await paced({ action: 'type', ref: named(capture, 'pw').ref, value: 'hunter2' });
+  assert.equal(secret.result.ok, false);
+  assert.equal(secret.caption, null);
+  assert.equal(await page.$eval('[name=pw]', (el) => el.value), '');
+});

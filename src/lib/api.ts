@@ -459,6 +459,116 @@ export async function reportBrowserReplay(
   return data.reportBrowserReplay;
 }
 
+const TARGET_FIELDS = /* GraphQL */ `
+  kind
+  type
+  name
+  label
+  placeholder
+  text
+  href
+  formLabel
+  context
+  ordinal
+  matches
+`;
+
+const NEXT_BROWSER_AGENT_RUN_ACTION = /* GraphQL */ `
+  mutation NextBrowserAgentRunAction($id: String!) {
+    nextBrowserAgentRunAction(id: $id) {
+      status
+      seq
+      kind
+      title
+      purpose
+      value
+      confirm
+      seconds
+      message
+      target {
+        ${TARGET_FIELDS}
+      }
+      fields {
+        name
+        label
+        target {
+          ${TARGET_FIELDS}
+        }
+      }
+    }
+  }
+`;
+
+/** What to do now in a run of a guided workflow of the caller's own. What comes back is checked by `cleanAction`. */
+export async function nextBrowserAgentRunAction(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<unknown> {
+  const data = await graphqlCall<{ nextBrowserAgentRunAction: unknown }>(
+    serverUrl,
+    accessToken,
+    NEXT_BROWSER_AGENT_RUN_ACTION,
+    { id },
+    fetchImpl,
+  );
+  return data.nextBrowserAgentRunAction;
+}
+
+const REPORT_BROWSER_AGENT_RUN = /* GraphQL */ `
+  mutation ReportBrowserAgentRun($input: ReportBrowserAgentRunInput!) {
+    reportBrowserAgentRun(input: $input)
+  }
+`;
+
+/** What came of an action of a run. False: the run is over on the server (stop here). */
+export async function reportBrowserAgentRun(
+  serverUrl: string,
+  accessToken: string,
+  input: {
+    id: string;
+    seq: number;
+    state: string;
+    message: string | null;
+    values: string | null;
+    url: string | null;
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const data = await graphqlCall<{ reportBrowserAgentRun: boolean }>(
+    serverUrl,
+    accessToken,
+    REPORT_BROWSER_AGENT_RUN,
+    { input },
+    fetchImpl,
+  );
+  return data.reportBrowserAgentRun;
+}
+
+const STOP_BROWSER_AGENT_RUN = /* GraphQL */ `
+  mutation StopBrowserAgentRun($id: String!) {
+    stopBrowserAgentRun(id: $id)
+  }
+`;
+
+/** Ends a run of the caller's own on the server (it was stopped in the extension). */
+export async function stopBrowserAgentRun(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const data = await graphqlCall<{ stopBrowserAgentRun: boolean }>(
+    serverUrl,
+    accessToken,
+    STOP_BROWSER_AGENT_RUN,
+    { id },
+    fetchImpl,
+  );
+  return data.stopBrowserAgentRun;
+}
+
 const REPAIR_FIELDS = /* GraphQL */ `
   status
   decision

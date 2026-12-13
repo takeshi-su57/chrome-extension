@@ -292,10 +292,10 @@ describe('replay: steps that are the person’s', () => {
 });
 
 describe('callPageAgent', () => {
-  it('reaches replay on the installed agent', () => {
+  it('reaches replay on the installed agent', async () => {
     (globalThis as { __luckyplansAgent?: unknown }).__luckyplansAgent = agent;
     const heard = clicks('#go');
-    const result = callPageAgent('replay', {
+    const result = await callPageAgent('replay', {
       kind: 'click',
       control: true,
       target: target({ label: 'Create' }),

@@ -37,14 +37,43 @@
  *    fields, and nothing that looks like a private key or recovery phrase is
  *    typed anywhere;
  *  - every click, typed text, selection and key press shows a notice on the
- *    page.
+ *    page, and (`actPaced`, `replayPaced`, what the background calls) is
+ *    shown as it happens: a drawn cursor travels to the element with a
+ *    caption, at a person's pace.
  * Whether control is allowed at all is the background's decision (the side
  * panel's "Allow page control" switch); this file is told with `control`.
  */
 
 import { sameShape } from './page-replay';
 
-export const PAGE_AGENT_VERSION = 5;
+export const PAGE_AGENT_VERSION = 7;
+
+/**
+ * How fast the agent acts when a person can watch (`actPaced`, `replayPaced`):
+ * a person's pace, with the small variation a hand has, so what happens on
+ * the page can be followed and a site is never worked faster than by hand.
+ * It is for the person watching, not a disguise: nothing here hides from a
+ * site that the actions are scripted (SECURITY.md, "Seen while it acts").
+ */
+export const PAGE_PACE = {
+  /** Moving the drawn cursor: a base time plus time per pixel, within bounds. */
+  moveBaseMs: 220,
+  moveMsPerPx: 0.9,
+  moveMinMs: 280,
+  moveMaxMs: 1_400,
+  /** Resting on the element before acting, so the eye catches up. */
+  dwellMs: [180, 450],
+  /** Typing: per key, with longer rests after a space or punctuation. */
+  keyMs: [45, 120],
+  restMs: [140, 320],
+  /** Text is typed in at most this many strokes, so a long text does not take minutes. */
+  maxStrokes: 160,
+  /** Waiting for a smooth scroll to settle. */
+  scrollSettleMs: 1_600,
+  /** The cursor fades away when nothing was done for this long. */
+  idleMs: 6_000,
+  frameMs: 16,
+} as const;
 
 export const PAGE_LIMITS = {
   maxElements: 400,
@@ -53,6 +82,9 @@ export const PAGE_LIMITS = {
   maxPinned: 50,
   maxTypeChars: 2_000,
   maxTargetTextChars: 200,
+  /** What one field of a run's read step may hold, and how many fields one step reads. */
+  maxReadChars: 20_000,
+  maxReadFields: 40,
 } as const;
 
 export interface PageElement {
@@ -120,6 +152,8 @@ export interface PageActionRequest {
   value?: string | null;
   /** The label the element had when the request was made. */
   expect?: string | null;
+  /** Shown next to the cursor while it happens: what is being done, and why. */
+  caption?: string | null;
 }
 
 export interface PageActionResult {
@@ -186,6 +220,9 @@ export type RecordSink = (event: RecordedEvent) => void;
 export interface PageAgentOptions {
   /** Tests only: also record scripted events (a test cannot make a trusted one). */
   recordUntrusted?: boolean;
+  /** Tests only: the clock and the dice of the paced actions. */
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
 }
 
 /** One step of a replay, as the background asks for it (page-replay.ts). */
@@ -205,6 +242,18 @@ export interface ReplayStepRequest {
   probe?: boolean;
 }
 
+/** Fields to read from the page for a run of a guided workflow (page-agent-run.ts). */
+export interface PageReadRequest {
+  fields: { name: string; target: Partial<RecordedTarget> | null }[];
+}
+
+export interface PageReadResult {
+  /** What each field's element reads. Never a secret: such a field is left out. */
+  values: Record<string, string>;
+  /** The fields whose element was not found, or may not be read. */
+  missing: string[];
+}
+
 export interface ReplayStepResult {
   /** waiting: not possible yet (the element is not there, is covered, or the person has not done their part). */
   state: 'done' | 'waiting' | 'failed';
@@ -219,6 +268,18 @@ export interface PageAgent {
   /** Turns the recorder on or off; returns whether it is on. */
   record(on: boolean): boolean;
   replay(request: ReplayStepRequest): ReplayStepResult;
+  /**
+   * `act`, shown: the page scrolls to the element, a drawn cursor travels to
+   * it with a caption, text is typed key by key. The same guards, the same
+   * result; only slower, at a person's pace.
+   */
+  actPaced(request: PageActionRequest): Promise<PageActionResult>;
+  /** `replay`, shown the same way. A probe is not shown. */
+  replayPaced(request: ReplayStepRequest): Promise<ReplayStepResult>;
+  /** What the described elements read: their text, or a field's own value. Never a secret. */
+  read(request: PageReadRequest): PageReadResult;
+  /** `read`, shown: the cursor visits each element as it is read. */
+  readPaced(request: PageReadRequest): Promise<PageReadResult>;
 }
 
 const LISTED =
@@ -245,6 +306,8 @@ const SECRET_NAME =
   /pass(word|code|phrase)|passwd|seed|mnemonic|recovery|private.?key|secret|cvv|cvc|card.?number|\botp\b|2fa|\bpin\b/i;
 const MARK = 'data-luckyplans-highlight';
 const NOTICE = 'data-luckyplans-notice';
+const CURSOR = 'data-luckyplans-cursor';
+const ACCENT = '#f59e0b';
 const OUTLINE: [property: string, value: string][] = [
   ['outline', '3px solid #f59e0b'],
   ['outline-offset', '2px'],
@@ -290,6 +353,12 @@ export function createPageAgent(
   let acting = false;
   /** Fields the person typed into since their text was last reported. */
   const dirty = new Set<Element>();
+  /** Text a paced action has just typed key by key: `type` does not type it again. */
+  let typedFor: { element: Element; value: string } | null = null;
+  const sleep =
+    options.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+  const random = options.random ?? Math.random;
+  const between = ([low, high]: readonly [number, number]) => low + random() * (high - low);
 
   const clean = (value: string | null | undefined, max: number = PAGE_LIMITS.maxChars) => {
     const text = (value ?? '').replace(/\s+/g, ' ').trim();
@@ -717,6 +786,17 @@ export function createPageAgent(
     }
     const field = el as HTMLInputElement;
     const isField = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+    const shown = typedFor;
+    typedFor = null;
+    if (shown?.element === el && shown.value === value && (!isField || field.value === value)) {
+      // Typed key by key a moment ago, in front of the person: only the end of typing is left.
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+      return {
+        ok: true,
+        message: `Typed ${String(value.length)} characters into ${describe(el)}`,
+        ref: refOf(el),
+      };
+    }
     field.focus({ preventScroll: true });
     if (isField) field.select();
     else getSelection()?.selectAllChildren(el);
@@ -803,6 +883,9 @@ export function createPageAgent(
     return { ok: true, message: `Pressed ${key} on ${describe(el)}`, ref: refOf(el) };
   };
 
+  /** True while a paced scroll runs: the page glides instead of jumping. */
+  let smooth = false;
+
   const scroll = (move: string): PageActionResult => {
     if (!(SCROLL_MOVES as readonly string[]).includes(move)) {
       return fail(`Scroll is one of: ${SCROLL_MOVES.join(', ')}`);
@@ -830,6 +913,20 @@ export function createPageAgent(
         : move === 'bottom'
           ? box.scrollHeight
           : before + (move === 'down' ? page : -page);
+    if (smooth) {
+      // Shown: the page glides there, and whether it could move is known from where it is.
+      const limit = box.scrollHeight - box.clientHeight;
+      const reach = Math.min(Math.max(top, 0), Math.max(limit, 0));
+      box.scrollTo({ top, behavior: 'smooth' });
+      return {
+        ok: true,
+        message:
+          Math.abs(reach - before) > 1
+            ? `Scrolled ${move}`
+            : `Already at the ${move === 'down' || move === 'bottom' ? 'bottom' : 'top'}`,
+        ref: null,
+      };
+    }
     box.scrollTo({ top, behavior: 'instant' });
     const moved = Math.abs(box.scrollTop - before) > 1;
     return {
@@ -850,7 +947,8 @@ export function createPageAgent(
     }
   }
 
-  function perform(request: PageActionRequest): PageActionResult {
+  /** `dry`: everything but the action itself, to know whether it can be done now. */
+  function perform(request: PageActionRequest, dry = false): PageActionResult {
     const action = request.action;
     if (action === 'clear-highlight') {
       unmark();
@@ -886,6 +984,7 @@ export function createPageAgent(
     if (secret) return fail(secret);
     const refusal = blocked(el, request);
     if (refusal) return fail(refusal);
+    if (dry) return { ok: true, message: null, ref: refOf(el) };
     const result =
       action === 'click'
         ? click(el)
@@ -898,6 +997,352 @@ export function createPageAgent(
       // The outline shows, in the next screenshot, what was acted on.
       if (el.isConnected) mark(el);
       if (result.message) notice(result.message);
+      pulse();
+    }
+    return result;
+  }
+
+  // ── Acting where a person can follow it ───────────────────────────────────
+
+  let cursor: { host: HTMLElement; label: HTMLElement; x: number; y: number } | null = null;
+  let cursorTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Styles for a part of the cursor. Never in the way: a click goes through it to the page. */
+  const style = (el: HTMLElement, styles: [string, string][]) => {
+    for (const [property, value] of [...styles, ['pointer-events', 'none']] as const) {
+      el.style.setProperty(property, value, 'important');
+    }
+  };
+
+  /** The drawn cursor: not the person's pointer, which stays theirs. */
+  const showCursor = (caption: string | null) => {
+    if (!cursor?.host.isConnected) {
+      document.querySelector(`[${CURSOR}]`)?.remove();
+      const host = document.createElement('div');
+      host.setAttribute(CURSOR, '');
+      host.setAttribute('aria-hidden', 'true');
+      style(host, [
+        ['all', 'initial'],
+        ['position', 'fixed'],
+        ['left', '0'],
+        ['top', '0'],
+        ['z-index', '2147483647'],
+        ['transition', 'opacity 300ms'],
+      ]);
+      const arrow = document.createElement('div');
+      style(arrow, [
+        ['all', 'initial'],
+        ['display', 'block'],
+        ['width', '0'],
+        ['height', '0'],
+        ['border-left', `14px solid ${ACCENT}`],
+        ['border-bottom', '14px solid transparent'],
+        ['border-top', '4px solid transparent'],
+        ['filter', 'drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6))'],
+        ['transform', 'rotate(-20deg)'],
+        ['transform-origin', '0 0'],
+      ]);
+      const label = document.createElement('div');
+      style(label, [
+        ['all', 'initial'],
+        ['display', 'none'],
+        ['position', 'absolute'],
+        ['left', '16px'],
+        ['top', '18px'],
+        ['max-width', '320px'],
+        ['width', 'max-content'],
+        ['padding', '4px 8px'],
+        ['border-radius', '6px'],
+        ['background', '#111827'],
+        ['color', '#f9fafb'],
+        ['border', `1px solid ${ACCENT}`],
+        ['font', '12px/1.35 system-ui, sans-serif'],
+        ['box-shadow', '0 4px 12px rgba(0, 0, 0, 0.3)'],
+      ]);
+      host.append(arrow, label);
+      document.documentElement.append(host);
+      // It comes in from the edge it was last seen at, or from the left edge.
+      cursor = {
+        host,
+        label,
+        x: cursor?.x ?? -20,
+        y: cursor?.y ?? Math.round(innerHeight * (0.3 + random() * 0.4)),
+      };
+      place(cursor.x, cursor.y);
+    }
+    cursor.host.style.setProperty('opacity', '1', 'important');
+    cursor.label.textContent = caption ? `LuckyPlans · ${caption}` : '';
+    cursor.label.style.setProperty('display', caption ? 'block' : 'none', 'important');
+    if (cursorTimer) clearTimeout(cursorTimer);
+    cursorTimer = setTimeout(() => {
+      cursor?.host.style.setProperty('opacity', '0', 'important');
+      cursorTimer = setTimeout(() => cursor?.host.remove(), 400);
+    }, PAGE_PACE.idleMs);
+    return cursor;
+  };
+
+  const place = (x: number, y: number) => {
+    if (!cursor) return;
+    cursor.x = x;
+    cursor.y = y;
+    cursor.host.style.setProperty(
+      'transform',
+      `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`,
+      'important',
+    );
+  };
+
+  /** A ring where the cursor is, when something was done there. */
+  const pulse = () => {
+    if (!cursor?.host.isConnected) return;
+    const ring = document.createElement('div');
+    style(ring, [
+      ['all', 'initial'],
+      ['position', 'absolute'],
+      ['left', '-12px'],
+      ['top', '-12px'],
+      ['width', '24px'],
+      ['height', '24px'],
+      ['border-radius', '50%'],
+      ['border', `2px solid ${ACCENT}`],
+      ['opacity', '0.9'],
+      ['transition', 'transform 450ms ease-out, opacity 450ms ease-out'],
+    ]);
+    cursor.host.append(ring);
+    // The next frame, so the change is a transition.
+    setTimeout(() => {
+      style(ring, [
+        ['transform', 'scale(2.4)'],
+        ['opacity', '0'],
+      ]);
+    }, PAGE_PACE.frameMs);
+    setTimeout(() => {
+      ring.remove();
+    }, 600);
+  };
+
+  /** Moves the drawn cursor to a point along a curve, slow-fast-slow, as a hand does. */
+  const glide = async (toX: number, toY: number) => {
+    const from = cursor ? { x: cursor.x, y: cursor.y } : { x: toX, y: toY };
+    const distance = Math.hypot(toX - from.x, toY - from.y);
+    if (distance < 2) return;
+    const duration =
+      Math.min(
+        PAGE_PACE.moveMaxMs,
+        Math.max(PAGE_PACE.moveMinMs, PAGE_PACE.moveBaseMs + distance * PAGE_PACE.moveMsPerPx),
+      ) *
+      (0.85 + random() * 0.3);
+    // Two control points off the straight line, on the same side: an arc, never a ruler.
+    const bend = (random() < 0.5 ? -1 : 1) * distance * (0.08 + random() * 0.14);
+    const nx = -(toY - from.y) / distance;
+    const ny = (toX - from.x) / distance;
+    const control = (t: number) => ({
+      x: from.x + (toX - from.x) * t + nx * bend,
+      y: from.y + (toY - from.y) * t + ny * bend,
+    });
+    const a = control(0.3);
+    const b = control(0.7);
+    // A page nobody is looking at is not animated: the cursor is put where it goes.
+    const steps = document.hidden ? 1 : Math.max(1, Math.round(duration / PAGE_PACE.frameMs));
+    for (let step = 1; step <= steps; step++) {
+      const linear = step / steps;
+      const t = linear * linear * (3 - 2 * linear);
+      const u = 1 - t;
+      place(
+        u * u * u * from.x + 3 * u * u * t * a.x + 3 * u * t * t * b.x + t * t * t * toX,
+        u * u * u * from.y + 3 * u * u * t * a.y + 3 * u * t * t * b.y + t * t * t * toY,
+      );
+      await sleep(duration / steps);
+    }
+  };
+
+  /** Scrolls smoothly until the element is in view, and waits for the page to come to rest. */
+  const settle = async (el: Element | null, move: () => void) => {
+    const where = () => (el ? el.getBoundingClientRect().top : scrollY) + scrollX / 1e6;
+    let last = where();
+    move();
+    let still = 0;
+    for (let waited = 0; waited < PAGE_PACE.scrollSettleMs && still < 3; waited += 50) {
+      await sleep(50);
+      const now = where();
+      still = Math.abs(now - last) < 0.5 ? still + 1 : 0;
+      last = now;
+    }
+  };
+
+  const inView = (el: Element) => {
+    const rect = el.getBoundingClientRect();
+    return (
+      rect.top >= 0 && rect.left >= 0 && rect.bottom <= innerHeight && rect.right <= innerWidth
+    );
+  };
+
+  /** Brings the cursor to an element, with what is about to happen written next to it. */
+  const bringIntoView = async (el: Element) => {
+    if (inView(el)) return;
+    await settle(el, () => {
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
+    });
+  };
+
+  const approach = async (el: Element, caption: string | null) => {
+    showCursor(clean(caption, 160));
+    const rect = el.getBoundingClientRect();
+    // Somewhere in the middle part of it, not the exact centre every time.
+    await glide(
+      rect.x + rect.width * (0.35 + random() * 0.3),
+      rect.y + rect.height * (0.35 + random() * 0.3),
+    );
+    await sleep(between(PAGE_PACE.dwellMs));
+  };
+
+  /**
+   * Types text into a field key by key. False when it could not (a field the
+   * editor does not serve, or one that changes what is typed): `type` then
+   * does it at once, with its own checks.
+   */
+  const typeShown = async (el: Element, value: string): Promise<boolean> => {
+    if (!value || untypeable(el) || looksLikeSecret(value)) return false;
+    if (value.length > PAGE_LIMITS.maxTypeChars) return false;
+    const field = el as HTMLInputElement;
+    const isField = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+    const insert = (text: string | null): boolean => {
+      acting = true;
+      try {
+        /* eslint-disable @typescript-eslint/no-deprecated */
+        return text === null
+          ? document.execCommand('delete', false)
+          : document.execCommand('insertText', false, text);
+        /* eslint-enable @typescript-eslint/no-deprecated */
+      } catch {
+        return false;
+      } finally {
+        acting = false;
+      }
+    };
+    field.focus({ preventScroll: true });
+    if (isField) field.select();
+    else getSelection()?.selectAllChildren(el);
+    const had = isField ? field.value : el.textContent;
+    if (had && !insert(null)) return false;
+    // Whole characters, so one that is two code units (an emoji) is one stroke.
+    const letters = Array.from(value);
+    const size = Math.ceil(letters.length / PAGE_PACE.maxStrokes);
+    let typed = '';
+    for (let at = 0; at < letters.length; at += size) {
+      const stroke = letters.slice(at, at + size).join('');
+      if (document.activeElement !== el && !el.contains(document.activeElement)) return false;
+      if (!insert(stroke)) return false;
+      typed += stroke;
+      if (isField && field.value !== typed) return false;
+      await sleep(between(/[\s.,;:!?]$/.test(stroke) ? PAGE_PACE.restMs : PAGE_PACE.keyMs));
+    }
+    typedFor = { element: el, value };
+    return true;
+  };
+
+  const VERBS: Partial<Record<string, string>> = {
+    click: 'Clicking',
+    type: 'Typing into',
+    select: 'Choosing in',
+    press: 'Pressing a key on',
+  };
+
+  async function actPaced(request: PageActionRequest): Promise<PageActionResult> {
+    const action = request.action;
+    if (action === 'scroll') {
+      let result = fail('This page does not scroll');
+      // The same move, made smoothly: `scroll` reads where the page was and says what happened.
+      await settle(null, () => {
+        smooth = true;
+        try {
+          result = act(request);
+        } finally {
+          smooth = false;
+        }
+      });
+      return result;
+    }
+    if (!(CONTROL_ACTIONS as readonly string[]).includes(action) || !request.control) {
+      return act(request);
+    }
+    const found = resolve(request);
+    if (!(found instanceof Element) || !isVisible(found)) return act(request);
+    await bringIntoView(found);
+    // What is not going to happen is not shown: the refusal is the answer.
+    if (!perform(request, true).ok) return act(request);
+    await approach(found, request.caption ?? `${VERBS[action] ?? 'Acting on'} ${describe(found)}`);
+    // The page may have changed while the cursor travelled: every check again, then the action.
+    if (action === 'type' && perform(request, true).ok) {
+      await typeShown(found, request.value ?? '');
+    }
+    // Answered at once: a click may load another page, and this one's timers go with it.
+    return act(request);
+  }
+
+  async function replayPaced(request: ReplayStepRequest): Promise<ReplayStepResult> {
+    if (request.probe || request.kind === 'manual' || !request.control) return replay(request);
+    const found = request.target ? locate(request.target) : null;
+    if (found instanceof Element && isVisible(found)) await bringIntoView(found);
+    const ready = replay({ ...request, probe: true });
+    const el = ready.state === 'done' && ready.ref ? byRef.get(ready.ref)?.deref() : null;
+    if (!el) return replay(request);
+    await approach(el, request.summary ?? `${VERBS[request.kind] ?? 'Acting on'} ${describe(el)}`);
+    if (request.kind === 'type' && replay({ ...request, probe: true }).state === 'done') {
+      await typeShown(el, request.value ?? '');
+    }
+    const result = replay(request);
+    if (result.state === 'done') pulse();
+    return result;
+  }
+
+  // ── Reading fields for a run ──────────────────────────────────────────────
+
+  /** What an element reads: a field's value, a chosen option's text, else its text. Null for a secret. */
+  const readOf = (el: Element): string | null => {
+    if (secretField(el)) return null;
+    let value: string | null;
+    if (el instanceof HTMLSelectElement) {
+      value = clean(el.selectedOptions[0]?.textContent, PAGE_LIMITS.maxReadChars);
+    } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      const checked = checkedOf(el);
+      value = checked === null ? clean(el.value, PAGE_LIMITS.maxReadChars) : String(checked);
+    } else {
+      value = textOf(el, PAGE_LIMITS.maxReadChars);
+    }
+    return value && !looksLikeSecret(value) ? value : null;
+  };
+
+  const readable = (request: PageReadRequest) =>
+    (Array.isArray(request.fields) ? request.fields : []).slice(0, PAGE_LIMITS.maxReadFields);
+
+  function read(request: PageReadRequest): PageReadResult {
+    const result: PageReadResult = { values: {}, missing: [] };
+    for (const field of readable(request)) {
+      const found = field.target ? locate(field.target) : null;
+      const value = found instanceof Element ? readOf(found) : null;
+      if (value === null) result.missing.push(field.name);
+      else result.values[field.name] = value;
+    }
+    return result;
+  }
+
+  async function readPaced(request: PageReadRequest): Promise<PageReadResult> {
+    const result: PageReadResult = { values: {}, missing: [] };
+    for (const field of readable(request)) {
+      const found = field.target ? locate(field.target) : null;
+      const value = found instanceof Element ? readOf(found) : null;
+      if (!(found instanceof Element) || value === null) {
+        result.missing.push(field.name);
+        continue;
+      }
+      // Shown as it is read, so the person sees what is taken from the page.
+      if (isVisible(found)) {
+        await bringIntoView(found);
+        await approach(found, `Reading ${describe(found)}`);
+      }
+      // Read after the cursor arrived: the page may have filled it in meanwhile.
+      result.values[field.name] = readOf(found) ?? value;
     }
     return result;
   }
@@ -1319,7 +1764,17 @@ export function createPageAgent(
     return answer('done', result.message, el);
   }
 
-  return { version: PAGE_AGENT_VERSION, extract, act, record, replay };
+  return {
+    version: PAGE_AGENT_VERSION,
+    extract,
+    act,
+    record,
+    replay,
+    actPaced,
+    replayPaced,
+    read,
+    readPaced,
+  };
 }
 
 /** Puts the agent on the page's isolated-world global, once per document and version. */
@@ -1338,7 +1793,7 @@ export function installPageAgent(sink: RecordSink | null = null): PageAgent {
  * source): must be self-contained. Calls the agent the unlisted script put there.
  */
 export function callPageAgent(
-  method: 'extract' | 'act' | 'record' | 'replay',
+  method: 'extract' | 'act' | 'record' | 'replay' | 'read',
   argument: unknown,
   recording?: boolean | null,
 ): unknown {
@@ -1349,6 +1804,8 @@ export function callPageAgent(
   if (typeof recording === 'boolean') agent.record?.(recording);
   if (method === 'record') return recording ?? null;
   if (method === 'extract') return agent.extract?.(undefined);
-  if (method === 'replay') return agent.replay?.(argument);
-  return agent.act?.(argument);
+  // Shown to the person as it happens, at a person's pace (a promise: the caller waits for it).
+  if (method === 'replay') return (agent.replayPaced ?? agent.replay)?.(argument);
+  if (method === 'read') return (agent.readPaced ?? agent.read)?.(argument);
+  return (agent.actPaced ?? agent.act)?.(argument);
 }

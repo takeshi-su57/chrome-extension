@@ -156,6 +156,36 @@ so every layer has its own check.
   recording opened (next section but one). A click can follow a link, as a
   person's would.
 
+### Seen while it acts
+
+Whatever acts on the page on request (page control, a replay, a workflow
+run) is shown to the person at the browser as it happens, so nothing on
+their page moves without them seeing what and why.
+
+- **A drawn cursor.** Before a click, typed text, a selection or a key
+  press, a cursor drawn by the extension travels to the element along a
+  curve, with a caption next to it: what is about to be done, or the reason
+  the server gave. A ring shows where it acted. It is a picture on the page:
+  the person's own pointer is never moved or captured, the cursor and its
+  parts never take a click (`pointer-events: none`), and it fades after six
+  seconds without an action.
+- **A person's pace.** The page scrolls smoothly to the element, the cursor
+  takes about as long as a hand would for the distance, rests, and text is
+  typed key by key (`PAGE_PACE` in `page-agent.ts`; a long text in at most
+  160 strokes). Times vary a little, as a hand's do. With the limit of 20
+  actions a minute, a site is never worked faster than by hand.
+- **What the pace is for.** For the person watching, and to be gentle on the
+  site. It is not a disguise: the events are still scripted
+  (`isTrusted: false`), no `debugger` is used, and nothing is done to look
+  like a person to a site that checks. On a site whose terms forbid
+  automation, the answer is not to automate it.
+- **No guard is loosened.** Every check of page control runs before anything
+  is shown (a refusal shows nothing) and again after the cursor arrived,
+  since the page may have changed meanwhile; then the action is the same
+  one `act` does.
+- A tab nobody is looking at is not animated (the cursor is put where it
+  goes), and the first action after a page loads comes in from the edge.
+
 ### Recording (what the person themselves does)
 
 Sharing shows a page; recording also keeps what its owner does on it, so it
@@ -285,6 +315,54 @@ steps. Two things differ from replaying one recording.
 - What this adds to what leaves the browser: nothing new in kind. The page's
   elements (labels, never values) already go to the server while sharing is
   on; during a repair the server shows them to the model.
+
+### Runs of guided workflows (steps the owner taught one at a time)
+
+A guided workflow of one of the person's own browser agents (be
+`docs/browser-agents.md`, "Guided workflows") is a graph of steps with
+branches and loops, so it cannot arrive as one plan. The server sends an
+`agent-run` command naming the run; the extension then asks the server what
+to do, does that **one** action on the shared tab, says what came of it,
+and asks again (`page-agent-run-runner.ts`). Whose and where, consent, and
+every guard of page control are as for a replay. What is particular:
+
+- **What an action is.** One of: open an address, click, type, select,
+  press a key, read named fields, ask the person, rest. `cleanAction` checks
+  each one before anything is done: only these kinds, only `http(s)`
+  addresses, an element only as a description (kind, label, position among
+  its likes), every text cut to size. No selector, HTML or code is taken,
+  and an action of a kind this version does not know ends the run.
+- **The person decides what commits them.** A step whose control reads like
+  submit, send, apply, pay, buy, delete, publish and the like, or that the
+  owner marked, waits in the side panel: it says what is about to be done
+  (never the text to be typed) and nothing happens until **Continue**. **Not
+  this one** or five minutes without an answer count as "no", and the step
+  is reported as not done. The extension decides this by the control's own
+  label as well as by what the server says, so a server that forgot to mark
+  a step cannot make it go through unasked.
+- **Reading.** For a `read` step the page agent returns the text of the
+  elements the step describes (`read` in `page-agent.ts`), with the cursor
+  visiting each so the person sees what is taken. A field that takes a
+  secret is never read, and a value that looks like a key is left out. For
+  fields with no known place, the extension publishes the page as sharing
+  does and the server reads them from that capture (a model on a research
+  node does the reading). Nothing new in kind leaves the browser: page text
+  and element labels already go to the server while sharing is on. What is
+  new is that a few field values the owner named are kept on the server as
+  the agent's records.
+- **Decisions are made on the server**, by a rule or by a model choosing
+  among options the owner wrote. The extension never receives a decision to
+  carry out, only the next action; a model cannot hand it anything but one
+  of the action kinds above.
+- **Pace.** Every action is shown and paced as in "Seen while it acts", with
+  a pause of about a second between two actions, inside the limit of 20
+  actions a minute. A `rest` is kept by the server; the extension only asks
+  again every 20 seconds.
+- **Stopping.** **Stop agent** in the side panel, turning off "Allow page
+  control" or sharing, another tab becoming the shared one, or the server
+  not answering five times in a row: the extension stops before its next
+  action and tells the server. A run does not survive a restart of the
+  extension and never resumes by itself.
 
 ## Secrets
 
