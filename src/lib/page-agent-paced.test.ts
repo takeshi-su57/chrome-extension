@@ -198,3 +198,56 @@ describe('replayPaced', () => {
     expect(waits).toEqual([]);
   });
 });
+
+describe('readPaced', () => {
+  const PAGE_TO_READ = `
+    <h1>Build a dashboard</h1>
+    <p id="budget">Budget: $500</p>
+    <form>
+      <label>Title <input name="title" value="Senior dev" /></label>
+      <label>Password <input name="pw" type="password" value="hunter2" /></label>
+      <label for="level">Level</label>
+      <select id="level" name="level"><option>Entry</option><option selected>Expert</option></select>
+      <label>Remote <input name="remote" type="checkbox" checked /></label>
+    </form>
+  `;
+
+  it('reads what the described elements say, with the cursor visiting each', async () => {
+    document.body.innerHTML = PAGE_TO_READ;
+    const result = await agent.readPaced({
+      fields: [
+        { name: 'heading', target: { kind: 'other', text: 'Build a dashboard' } },
+        { name: 'budget', target: { kind: 'other', text: 'Budget: $500' } },
+        { name: 'title', target: { kind: 'input', label: 'Title' } },
+        { name: 'level', target: { kind: 'select', label: 'Level' } },
+        { name: 'remote', target: { kind: 'input', label: 'Remote' } },
+        { name: 'gone', target: { kind: 'button', label: 'Not here' } },
+        { name: 'nowhere', target: null },
+      ],
+    });
+    expect(result.values).toEqual({
+      heading: 'Build a dashboard',
+      budget: 'Budget: $500',
+      title: 'Senior dev',
+      level: 'Expert',
+      remote: 'true',
+    });
+    expect(result.missing).toEqual(['gone', 'nowhere']);
+    expect(cursor()).not.toBeNull();
+    // It took its time: a move to each element it read.
+    expect(waits.length).toBeGreaterThan(5);
+  });
+
+  it('never reads a secret, shown or not', async () => {
+    document.body.innerHTML = PAGE_TO_READ;
+    const fields = [{ name: 'pw', target: { kind: 'input', label: 'Password' } }];
+    expect(await agent.readPaced({ fields })).toEqual({ values: {}, missing: ['pw'] });
+    expect(agent.read({ fields })).toEqual({ values: {}, missing: ['pw'] });
+    expect(cursor()).toBeNull();
+    // A value that is a key is not read from an ordinary field either.
+    field('title').value = 'ab'.repeat(32);
+    expect(
+      agent.read({ fields: [{ name: 'title', target: { kind: 'input', label: 'Title' } }] }),
+    ).toEqual({ values: {}, missing: ['title'] });
+  });
+});

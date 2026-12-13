@@ -40,6 +40,12 @@ interface ProtocolMap {
   stopReplay(): ActionResponse;
   /** The person did their part of a replay step (typed a secret, picked a file): go on. */
   continueReplay(): ActionResponse;
+  /** Stop the run of a guided workflow on the shared page. */
+  stopAgentRun(): ActionResponse;
+  /** The person agrees to the step the run waits at, or did their part of it. */
+  continueAgentRun(): ActionResponse;
+  /** The person says no to the step the run waits at: it is not done. */
+  declineAgentRun(): ActionResponse;
   getUpdateInfo(): UpdateInfo;
   updateNow(): UpdateNowResult;
 }

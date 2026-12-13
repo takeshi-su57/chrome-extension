@@ -316,6 +316,54 @@ steps. Two things differ from replaying one recording.
   elements (labels, never values) already go to the server while sharing is
   on; during a repair the server shows them to the model.
 
+### Runs of guided workflows (steps the owner taught one at a time)
+
+A guided workflow of one of the person's own browser agents (be
+`docs/browser-agents.md`, "Guided workflows") is a graph of steps with
+branches and loops, so it cannot arrive as one plan. The server sends an
+`agent-run` command naming the run; the extension then asks the server what
+to do, does that **one** action on the shared tab, says what came of it,
+and asks again (`page-agent-run-runner.ts`). Whose and where, consent, and
+every guard of page control are as for a replay. What is particular:
+
+- **What an action is.** One of: open an address, click, type, select,
+  press a key, read named fields, ask the person, rest. `cleanAction` checks
+  each one before anything is done: only these kinds, only `http(s)`
+  addresses, an element only as a description (kind, label, position among
+  its likes), every text cut to size. No selector, HTML or code is taken,
+  and an action of a kind this version does not know ends the run.
+- **The person decides what commits them.** A step whose control reads like
+  submit, send, apply, pay, buy, delete, publish and the like, or that the
+  owner marked, waits in the side panel: it says what is about to be done
+  (never the text to be typed) and nothing happens until **Continue**. **Not
+  this one** or five minutes without an answer count as "no", and the step
+  is reported as not done. The extension decides this by the control's own
+  label as well as by what the server says, so a server that forgot to mark
+  a step cannot make it go through unasked.
+- **Reading.** For a `read` step the page agent returns the text of the
+  elements the step describes (`read` in `page-agent.ts`), with the cursor
+  visiting each so the person sees what is taken. A field that takes a
+  secret is never read, and a value that looks like a key is left out. For
+  fields with no known place, the extension publishes the page as sharing
+  does and the server reads them from that capture (a model on a research
+  node does the reading). Nothing new in kind leaves the browser: page text
+  and element labels already go to the server while sharing is on. What is
+  new is that a few field values the owner named are kept on the server as
+  the agent's records.
+- **Decisions are made on the server**, by a rule or by a model choosing
+  among options the owner wrote. The extension never receives a decision to
+  carry out, only the next action; a model cannot hand it anything but one
+  of the action kinds above.
+- **Pace.** Every action is shown and paced as in "Seen while it acts", with
+  a pause of about a second between two actions, inside the limit of 20
+  actions a minute. A `rest` is kept by the server; the extension only asks
+  again every 20 seconds.
+- **Stopping.** **Stop agent** in the side panel, turning off "Allow page
+  control" or sharing, another tab becoming the shared one, or the server
+  not answering five times in a row: the extension stops before its next
+  action and tells the server. A run does not survive a restart of the
+  extension and never resumes by itself.
+
 ## Secrets
 
 - Never commit tokens. Build-time values come from `WXT_*` env vars, and

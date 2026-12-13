@@ -4,6 +4,9 @@ import { browser, type Browser } from 'wxt/browser';
 import {
   appendBrowserRecordingEvents,
   browserReplayPlan,
+  nextBrowserAgentRunAction,
+  reportBrowserAgentRun,
+  stopBrowserAgentRun,
   browserShareCommandsSubscription,
   graphqlWsUrl,
   isRecordingClosed,
@@ -28,6 +31,7 @@ import {
   looksLikeSecret,
   type PageActionResult,
   type PageExtract,
+  type PageReadResult,
   type ReplayStepResult,
 } from './page-agent';
 import {
@@ -41,8 +45,10 @@ import {
   RecordingQueue,
   type SenderLike,
 } from './page-recording';
+import { AGENT_RUN_COMMAND, type PageAgentRunState } from './page-agent-run';
+import { runAgentRun } from './page-agent-run-runner';
 import { cleanPlan, REPLAY_COMMAND, type PageReplayState, type ReplayPlan } from './page-replay';
-import { runReplay } from './page-replay-runner';
+import { runReplay, STOPPED_REMOTELY } from './page-replay-runner';
 import {
   ActionBudget,
   actionRequest,
@@ -65,6 +71,7 @@ import {
   pageControlItem,
   pageControlLogItem,
   pageRecordingItem,
+  pageAgentRunItem,
   pageReplayItem,
   pageShareStatusItem,
   pageSharingItem,
@@ -137,6 +144,13 @@ export class PageShareController {
   /** The replay being run: one at a time. */
   private replaying: { id: string; tabId: number; stop: string | null; continued: boolean } | null =
     null;
+  /** The run of a guided workflow being worked through: one at a time, and never beside a replay. */
+  private agentRun: {
+    id: string;
+    tabId: number;
+    stop: string | null;
+    answer: 'yes' | 'no' | null;
+  } | null = null;
 
   start() {
     if (this.running) return;
@@ -157,6 +171,7 @@ export class PageShareController {
     // Recording never outlives sharing; it ends while the session still works.
     await this.stopRecording();
     this.stopReplay('Sharing was turned off');
+    this.stopAgentRun('Sharing was turned off');
     this.running = false;
     if (this.timer) clearInterval(this.timer);
     if (this.debounce) clearTimeout(this.debounce);
@@ -372,7 +387,7 @@ export class PageShareController {
    */
   private async callAgent<T>(
     tabId: number,
-    method: 'extract' | 'act' | 'record' | 'replay',
+    method: 'extract' | 'act' | 'record' | 'replay' | 'read',
     argument: unknown,
     { immediately = false, recording }: { immediately?: boolean; recording?: boolean } = {},
   ) {
@@ -490,7 +505,11 @@ export class PageShareController {
       result = { ok: false, message: message(err), ref: null };
     }
     if (!result.ok && result.message) await this.setStatus({ error: result.message });
-    if (isControlCommand(command.type) || command.type === REPLAY_COMMAND)
+    if (
+      isControlCommand(command.type) ||
+      command.type === REPLAY_COMMAND ||
+      command.type === AGENT_RUN_COMMAND
+    )
       await this.log(command.type, result);
     if (command.id) {
       const session = await this.session();
@@ -578,6 +597,18 @@ export class PageShareController {
           return done(false, message(err));
         }
       }
+      case AGENT_RUN_COMMAND: {
+        if (!isFreshCommand(command, Date.now()))
+          return done(false, 'That request is too old to run now: ask again');
+        try {
+          const id = await this.prepareAgentRun(command.value);
+          // Runs on its own: the answer to the command is that it began.
+          void this.runAgent(id);
+          return done(true, 'The agent began its run: each step is shown on the page');
+        } catch (err) {
+          return done(false, message(err));
+        }
+      }
       default:
         return done(false, `This extension does not know "${command.type}": update it`);
     }
@@ -607,6 +638,7 @@ export class PageShareController {
   private async prepareReplay(id: string | null | undefined): Promise<ReplayPlan> {
     if (!id) throw new Error('No replay was named');
     if (this.replaying) throw new Error('A replay is already running here: stop it first');
+    if (this.agentRun) throw new Error('An agent is running here: stop it first');
     if (!(await pageControlItem.getValue()))
       throw new Error(
         'Page control is off: the person at this browser turns on "Allow page control" in the extension',
@@ -747,6 +779,145 @@ export class PageShareController {
   continueReplay(): boolean {
     if (!this.replaying) return false;
     this.replaying.continued = true;
+    return true;
+  }
+
+  // ── Runs of guided workflows ──────────────────────────────────────────────
+
+  /** Checks that a run the server asked for can begin here. Throws with a message fit to show. */
+  private async prepareAgentRun(id: string | null | undefined): Promise<string> {
+    if (!id) throw new Error('No run was named');
+    if (this.agentRun) throw new Error('An agent is already running here: stop it first');
+    if (this.replaying) throw new Error('A replay is running here: stop it first');
+    if (!(await pageControlItem.getValue()))
+      throw new Error(
+        'Page control is off: the person at this browser turns on "Allow page control" in the extension',
+      );
+    if (await pageRecordingItem.getValue())
+      throw new Error('This browser is recording: stop the recording before running an agent');
+    if (this.sharedTabId === null) throw new Error('No tab is shared right now');
+    if (!(await this.session())) throw new Error('Sign in first');
+    return id;
+  }
+
+  /** Works through a run on the tab that is shared now, one action at a time, until the server says it is over. */
+  private async runAgent(id: string) {
+    const tabId = this.sharedTabId;
+    if (tabId === null || this.agentRun || this.replaying) return;
+    const run = { id, tabId, stop: null as string | null, answer: null as 'yes' | 'no' | null };
+    this.agentRun = run;
+    const state: PageAgentRunState = {
+      id,
+      steps: 0,
+      title: null,
+      purpose: null,
+      doing: 'thinking',
+      restUntil: null,
+      waitingForYou: false,
+      ask: null,
+      canDecline: false,
+      status: 'running',
+      message: null,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+    };
+    await pageAgentRunItem.setValue(state);
+    const patch = async (change: Partial<PageAgentRunState>) => {
+      Object.assign(state, change);
+      await pageAgentRunItem.setValue({ ...state });
+    };
+    const session = async () => {
+      const now = await this.session();
+      if (!now) throw new Error('signed out');
+      return now;
+    };
+    const outcome = await runAgentRun({
+      now: () => Date.now(),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      random: () => Math.random(),
+      halted: async () => {
+        if (run.stop) return run.stop;
+        if (!this.running) return 'Sharing was turned off';
+        if (!(await pageControlItem.getValue())) return '"Allow page control" was turned off';
+        if (this.sharedTabId !== tabId) return 'Another tab became the shared one';
+        return null;
+      },
+      takeAction: () => this.budget.take(Date.now()),
+      open: async (url) => {
+        await browser.tabs.update(tabId, { url });
+      },
+      location: async () => {
+        const tab = await browser.tabs.get(tabId).catch(() => null);
+        return tab ? { url: tab.url ?? null, loading: tab.status !== 'complete' } : null;
+      },
+      step: async (request) => {
+        const result = await this.callAgent<ReplayStepResult>(tabId, 'replay', {
+          ...request,
+          control: await pageControlItem.getValue(),
+        });
+        // The page changed: show it in the shared view.
+        if (!request.probe) this.schedule(600);
+        return result;
+      },
+      read: (request) => this.callAgent<PageReadResult>(tabId, 'read', request),
+      publish: () => this.publishNow(),
+      next: async () => {
+        const { serverUrl, accessToken } = await session();
+        return nextBrowserAgentRunAction(serverUrl, accessToken, id);
+      },
+      report: async (input) => {
+        for (let attempt = 0; ; attempt++) {
+          const { serverUrl, accessToken } = await session();
+          try {
+            return await reportBrowserAgentRun(serverUrl, accessToken, { id, ...input });
+          } catch (err) {
+            if (attempt >= 2) throw err;
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+          }
+        }
+      },
+      progress: patch,
+      answered: () => {
+        const said = run.answer;
+        run.answer = null;
+        return said;
+      },
+    });
+    this.agentRun = null;
+    if (outcome.status === 'stopped' && outcome.message !== STOPPED_REMOTELY) {
+      // Stopped here: the server is told, so the run does not wait there for this extension.
+      await session()
+        .then(({ serverUrl, accessToken }) => stopBrowserAgentRun(serverUrl, accessToken, id))
+        .catch(() => undefined);
+    }
+    await patch({
+      status: outcome.status,
+      message: outcome.message,
+      waitingForYou: false,
+      ask: null,
+      canDecline: false,
+      restUntil: null,
+      endedAt: new Date().toISOString(),
+    });
+    await this.log(AGENT_RUN_COMMAND, {
+      ok: outcome.status === 'done',
+      message: `The agent’s run ${outcome.status === 'done' ? 'finished' : outcome.status} after ${String(outcome.steps)} steps${outcome.message ? `: ${outcome.message}` : ''}`,
+      ref: null,
+    });
+    this.schedule(300);
+  }
+
+  /** Stops the run before its next action. False when none is going on. */
+  stopAgentRun(reason = 'Stopped in the extension'): boolean {
+    if (!this.agentRun) return false;
+    this.agentRun.stop ??= reason;
+    return true;
+  }
+
+  /** What the person said to the step the run waits at. */
+  answerAgentRun(answer: 'yes' | 'no'): boolean {
+    if (!this.agentRun) return false;
+    this.agentRun.answer = answer;
     return true;
   }
 

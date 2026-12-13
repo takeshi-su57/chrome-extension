@@ -8,6 +8,7 @@ import { isRecordedMessage } from '@/lib/page-recording';
 import {
   pageControlItem,
   pageRecordingItem,
+  pageAgentRunItem,
   pageReplayItem,
   pageSharingItem,
 } from '@/lib/page-share-state';
@@ -62,6 +63,7 @@ export default defineBackground(() => {
   // The switch lives in storage, so a restarted worker picks sharing up again.
   const pageShare = new PageShareController();
   void closeLostReplay();
+  void closeLostAgentRun();
   void pageSharingItem.getValue().then((on) => {
     if (on) pageShare.start();
     // A recording exists only inside sharing.
@@ -151,6 +153,14 @@ export default defineBackground(() => {
   onMessage('stopReplay', () => answered(need(pageShare.stopReplay(), 'No replay is running')));
   onMessage('continueReplay', () =>
     answered(need(pageShare.continueReplay(), 'No replay is running')),
+  );
+
+  onMessage('stopAgentRun', () => answered(need(pageShare.stopAgentRun(), 'No run is going on')));
+  onMessage('continueAgentRun', () =>
+    answered(need(pageShare.answerAgentRun('yes'), 'No run is going on')),
+  );
+  onMessage('declineAgentRun', () =>
+    answered(need(pageShare.answerAgentRun('no'), 'No run is going on')),
   );
 
   onMessage('getUpdateInfo', async (): Promise<UpdateInfo> => {
@@ -266,6 +276,19 @@ async function updateThroughChrome(): Promise<UpdateNowResult> {
 
 /** The outcome of something the side panel asked for, with a message fit to show. */
 /** A replay does not outlive the worker that ran it: what storage still calls running has stopped. */
+async function closeLostAgentRun() {
+  const run = await pageAgentRunItem.getValue();
+  if (run?.status === 'running')
+    await pageAgentRunItem.setValue({
+      ...run,
+      status: 'stopped',
+      message: 'The extension restarted during the run',
+      waitingForYou: false,
+      ask: null,
+      endedAt: new Date().toISOString(),
+    });
+}
+
 async function closeLostReplay() {
   const replay = await pageReplayItem.getValue();
   if (replay?.status === 'running')

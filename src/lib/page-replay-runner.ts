@@ -61,6 +61,21 @@ export interface ReplayDeps {
   repairAnswer(index: number): Promise<RepairAnswer>;
 }
 
+/** What one step needs of the browser and the server: also used by runs of guided workflows (page-agent-run-runner.ts). */
+export type StepDeps = Pick<
+  ReplayDeps,
+  | 'now'
+  | 'sleep'
+  | 'halted'
+  | 'takeAction'
+  | 'open'
+  | 'location'
+  | 'step'
+  | 'report'
+  | 'progress'
+  | 'continued'
+>;
+
 export interface ReplayOutcome {
   status: Exclude<ReplayStatus, 'running'>;
   message: string | null;
@@ -68,12 +83,12 @@ export interface ReplayOutcome {
   index: number;
 }
 
-type StepOutcome =
+export type StepOutcome =
   | { ok: true; message: string | null; skipped?: boolean }
   | { ok: false; message: string; notFound?: boolean }
   | { halted: string };
 
-const STOPPED_REMOTELY = 'Stopped from the web app';
+export const STOPPED_REMOTELY = 'Stopped from the web app';
 const text = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export async function runReplay(plan: ReplayPlan, deps: ReplayDeps): Promise<ReplayOutcome> {
@@ -87,7 +102,7 @@ export async function runReplay(plan: ReplayPlan, deps: ReplayDeps): Promise<Rep
       if (!(await deps.report(index, 'running', null))) {
         return { status: 'stopped', message: STOPPED_REMOTELY, index };
       }
-      let outcome = step.kind === 'open' ? await open(step, deps) : await act(step, deps);
+      let outcome = step.kind === 'open' ? await openStep(step, deps) : await actStep(step, deps);
       if ('ok' in outcome && !outcome.ok && outcome.notFound && plan.repair) {
         outcome = await repair(step, outcome.message, deps);
       }
@@ -123,7 +138,7 @@ async function stopAt(index: number, reason: string, deps: ReplayDeps): Promise<
 }
 
 /** Waits until the page-control budget has room: a replay slows down, it does not fail. */
-async function budget(deps: ReplayDeps): Promise<string | null> {
+async function budget(deps: StepDeps): Promise<string | null> {
   while (!deps.takeAction()) {
     await deps.sleep(1_000);
     const halted = await deps.halted();
@@ -133,7 +148,7 @@ async function budget(deps: ReplayDeps): Promise<string | null> {
 }
 
 /** Waits for the page to be at an address like the one the recording was at. */
-async function arrive(expected: string, deps: ReplayDeps, loadMs = 0): Promise<StepOutcome> {
+async function arrive(expected: string, deps: StepDeps, loadMs = 0): Promise<StepOutcome> {
   const started = deps.now();
   for (;;) {
     const halted = await deps.halted();
@@ -155,7 +170,7 @@ async function arrive(expected: string, deps: ReplayDeps, loadMs = 0): Promise<S
   }
 }
 
-async function open(step: ReplayStep, deps: ReplayDeps): Promise<StepOutcome> {
+export async function openStep(step: ReplayStep, deps: StepDeps): Promise<StepOutcome> {
   if (!isWebAddress(step.value)) return { ok: false, message: 'That is not a web address' };
   const halted = await budget(deps);
   if (halted) return { halted };
@@ -170,7 +185,7 @@ async function open(step: ReplayStep, deps: ReplayDeps): Promise<StepOutcome> {
   return 'ok' in arrived && arrived.ok ? { ok: true, message: `Opened ${step.value}` } : arrived;
 }
 
-async function act(step: ReplayStep, deps: ReplayDeps): Promise<StepOutcome> {
+export async function actStep(step: ReplayStep, deps: StepDeps): Promise<StepOutcome> {
   const manual = step.kind === 'manual';
   const request = {
     kind: step.kind,
@@ -351,7 +366,7 @@ async function repair(step: ReplayStep, why: string, deps: ReplayDeps): Promise<
   }
   if (!fixed)
     return { ok: true, skipped: true, message: `Left out on the analyst’s advice: ${reason}` };
-  const outcome = await act(fixed, deps);
+  const outcome = await actStep(fixed, deps);
   if ('ok' in outcome && outcome.ok) {
     return {
       ok: true,

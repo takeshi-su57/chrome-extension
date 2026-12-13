@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { browser } from 'wxt/browser';
 
 import { RecordingPanel } from '@/components/RecordingPanel';
+import { AgentRunPanel } from '@/components/AgentRunPanel';
 import { ReplayPanel } from '@/components/ReplayPanel';
 import {
   ALL_SITES,
@@ -140,6 +141,7 @@ export function PageSharingCard() {
         </div>
       ) : null}
       {on ? <ReplayPanel /> : null}
+      {on ? <AgentRunPanel /> : null}
       {on ? <RecordingPanel /> : null}
     </section>
   );

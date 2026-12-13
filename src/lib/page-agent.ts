@@ -46,7 +46,7 @@
 
 import { sameShape } from './page-replay';
 
-export const PAGE_AGENT_VERSION = 6;
+export const PAGE_AGENT_VERSION = 7;
 
 /**
  * How fast the agent acts when a person can watch (`actPaced`, `replayPaced`):
@@ -82,6 +82,9 @@ export const PAGE_LIMITS = {
   maxPinned: 50,
   maxTypeChars: 2_000,
   maxTargetTextChars: 200,
+  /** What one field of a run's read step may hold, and how many fields one step reads. */
+  maxReadChars: 20_000,
+  maxReadFields: 40,
 } as const;
 
 export interface PageElement {
@@ -239,6 +242,18 @@ export interface ReplayStepRequest {
   probe?: boolean;
 }
 
+/** Fields to read from the page for a run of a guided workflow (page-agent-run.ts). */
+export interface PageReadRequest {
+  fields: { name: string; target: Partial<RecordedTarget> | null }[];
+}
+
+export interface PageReadResult {
+  /** What each field's element reads. Never a secret: such a field is left out. */
+  values: Record<string, string>;
+  /** The fields whose element was not found, or may not be read. */
+  missing: string[];
+}
+
 export interface ReplayStepResult {
   /** waiting: not possible yet (the element is not there, is covered, or the person has not done their part). */
   state: 'done' | 'waiting' | 'failed';
@@ -261,6 +276,10 @@ export interface PageAgent {
   actPaced(request: PageActionRequest): Promise<PageActionResult>;
   /** `replay`, shown the same way. A probe is not shown. */
   replayPaced(request: ReplayStepRequest): Promise<ReplayStepResult>;
+  /** What the described elements read: their text, or a field's own value. Never a secret. */
+  read(request: PageReadRequest): PageReadResult;
+  /** `read`, shown: the cursor visits each element as it is read. */
+  readPaced(request: PageReadRequest): Promise<PageReadResult>;
 }
 
 const LISTED =
@@ -1277,6 +1296,57 @@ export function createPageAgent(
     return result;
   }
 
+  // ── Reading fields for a run ──────────────────────────────────────────────
+
+  /** What an element reads: a field's value, a chosen option's text, else its text. Null for a secret. */
+  const readOf = (el: Element): string | null => {
+    if (secretField(el)) return null;
+    let value: string | null;
+    if (el instanceof HTMLSelectElement) {
+      value = clean(el.selectedOptions[0]?.textContent, PAGE_LIMITS.maxReadChars);
+    } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      const checked = checkedOf(el);
+      value = checked === null ? clean(el.value, PAGE_LIMITS.maxReadChars) : String(checked);
+    } else {
+      value = textOf(el, PAGE_LIMITS.maxReadChars);
+    }
+    return value && !looksLikeSecret(value) ? value : null;
+  };
+
+  const readable = (request: PageReadRequest) =>
+    (Array.isArray(request.fields) ? request.fields : []).slice(0, PAGE_LIMITS.maxReadFields);
+
+  function read(request: PageReadRequest): PageReadResult {
+    const result: PageReadResult = { values: {}, missing: [] };
+    for (const field of readable(request)) {
+      const found = field.target ? locate(field.target) : null;
+      const value = found instanceof Element ? readOf(found) : null;
+      if (value === null) result.missing.push(field.name);
+      else result.values[field.name] = value;
+    }
+    return result;
+  }
+
+  async function readPaced(request: PageReadRequest): Promise<PageReadResult> {
+    const result: PageReadResult = { values: {}, missing: [] };
+    for (const field of readable(request)) {
+      const found = field.target ? locate(field.target) : null;
+      const value = found instanceof Element ? readOf(found) : null;
+      if (!(found instanceof Element) || value === null) {
+        result.missing.push(field.name);
+        continue;
+      }
+      // Shown as it is read, so the person sees what is taken from the page.
+      if (isVisible(found)) {
+        await bringIntoView(found);
+        await approach(found, `Reading ${describe(found)}`);
+      }
+      // Read after the cursor arrived: the page may have filled it in meanwhile.
+      result.values[field.name] = readOf(found) ?? value;
+    }
+    return result;
+  }
+
   // ── Recording what the person does ────────────────────────────────────────
 
   /** A field the person can type in: a text input, a textarea, or an editable box. */
@@ -1694,7 +1764,17 @@ export function createPageAgent(
     return answer('done', result.message, el);
   }
 
-  return { version: PAGE_AGENT_VERSION, extract, act, record, replay, actPaced, replayPaced };
+  return {
+    version: PAGE_AGENT_VERSION,
+    extract,
+    act,
+    record,
+    replay,
+    actPaced,
+    replayPaced,
+    read,
+    readPaced,
+  };
 }
 
 /** Puts the agent on the page's isolated-world global, once per document and version. */
@@ -1713,7 +1793,7 @@ export function installPageAgent(sink: RecordSink | null = null): PageAgent {
  * source): must be self-contained. Calls the agent the unlisted script put there.
  */
 export function callPageAgent(
-  method: 'extract' | 'act' | 'record' | 'replay',
+  method: 'extract' | 'act' | 'record' | 'replay' | 'read',
   argument: unknown,
   recording?: boolean | null,
 ): unknown {
@@ -1726,5 +1806,6 @@ export function callPageAgent(
   if (method === 'extract') return agent.extract?.(undefined);
   // Shown to the person as it happens, at a person's pace (a promise: the caller waits for it).
   if (method === 'replay') return (agent.replayPaced ?? agent.replay)?.(argument);
+  if (method === 'read') return (agent.readPaced ?? agent.read)?.(argument);
   return (agent.actPaced ?? agent.act)?.(argument);
 }

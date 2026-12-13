@@ -1,0 +1,273 @@
+import { describe, expect, it } from 'vitest';
+
+import type { PageReadRequest, ReplayStepRequest, ReplayStepResult } from './page-agent';
+import { PAGE_AGENT_RUN, type PageAgentRunState } from './page-agent-run';
+import { runAgentRun } from './page-agent-run-runner';
+
+const target = (label: string) => ({ kind: 'button', label });
+const act = (seq: number, patch: object = {}) => ({
+  status: 'running',
+  seq,
+  kind: 'click',
+  title: `Step ${String(seq)}`,
+  purpose: null,
+  value: null,
+  target: target('Next'),
+  confirm: false,
+  fields: [],
+  seconds: null,
+  message: null,
+  ...patch,
+});
+const over = (status = 'done') => act(0, { kind: 'over', status, target: null });
+
+/** A server that hands out the given actions in order (one per report), and a page that does what it is told. */
+function world(
+  script: object[],
+  options: {
+    page?: (request: Omit<ReplayStepRequest, 'control'>) => ReplayStepResult | null;
+    read?: (request: PageReadRequest) => Record<string, string>;
+    answers?: (now: number) => 'yes' | 'no' | null;
+    halted?: (now: number) => string | null;
+    next?: (calls: number) => Error | null;
+    report?: (seq: number) => boolean;
+  } = {},
+) {
+  let now = 0;
+  let at = 0;
+  let calls = 0;
+  let opened: string | null = null;
+  const reports: { seq: number; state: string; message: string | null; values: string | null }[] =
+    [];
+  const requests: Omit<ReplayStepRequest, 'control'>[] = [];
+  const progress: Partial<PageAgentRunState>[] = [];
+  const sleeps: number[] = [];
+  let published = 0;
+  let pending: 'yes' | 'no' | null = null;
+  const run = runAgentRun({
+    now: () => now,
+    sleep: (ms) => {
+      sleeps.push(ms);
+      now += ms;
+      pending ??= options.answers?.(now) ?? null;
+      return Promise.resolve();
+    },
+    random: () => 0,
+    halted: () => Promise.resolve(options.halted?.(now) ?? null),
+    takeAction: () => true,
+    open: (url) => {
+      opened = url;
+      return Promise.resolve();
+    },
+    location: () => Promise.resolve({ url: opened ?? 'https://a.example/', loading: false }),
+    step: (request) => {
+      requests.push(request);
+      return Promise.resolve(
+        options.page ? options.page(request) : { state: 'done', message: 'Clicked', ref: 'e1' },
+      );
+    },
+    next: () => {
+      calls += 1;
+      const failed = options.next?.(calls);
+      if (failed) return Promise.reject(failed);
+      const current = script[Math.min(at, script.length - 1)] as { kind: string };
+      // What needs no report (a rest, a wait for the model) is said once.
+      if (['rest', 'think'].includes(current.kind)) at += 1;
+      return Promise.resolve(current);
+    },
+    report: (input) => {
+      reports.push(input);
+      at += 1;
+      return Promise.resolve(options.report?.(input.seq) ?? true);
+    },
+    read: (request) => Promise.resolve({ values: options.read?.(request) ?? {}, missing: [] }),
+    publish: () => {
+      published += 1;
+      return Promise.resolve();
+    },
+    progress: (patch) => {
+      progress.push(patch);
+      return Promise.resolve();
+    },
+    answered: () => {
+      const said = pending;
+      pending = null;
+      return said;
+    },
+  });
+  return { run, reports, requests, progress, sleeps, published: () => published };
+}
+
+describe('runAgentRun', () => {
+  it('does what the server hands it, one action at a time, until it is over', async () => {
+    const w = world([
+      act(1, { kind: 'open', value: 'https://a.example/jobs', target: null }),
+      act(2),
+      act(3, { kind: 'type', value: 'hello', target: { kind: 'input', label: 'Note' } }),
+      over(),
+    ]);
+    expect(await w.run).toEqual({ status: 'done', message: null, steps: 3 });
+    expect(w.reports.map((r) => [r.seq, r.state])).toEqual([
+      [1, 'done'],
+      [2, 'done'],
+      [3, 'done'],
+    ]);
+    // Looked first (a probe), then acted.
+    expect(w.requests.map((r) => [r.kind, r.probe ?? false, r.value ?? null])).toEqual([
+      ['click', true, null],
+      ['click', false, null],
+      ['type', true, 'hello'],
+      ['type', false, 'hello'],
+    ]);
+    // A pause between two actions.
+    expect(w.sleeps.filter((ms) => ms === PAGE_AGENT_RUN.stepGapMs[0])).toHaveLength(2);
+    expect(w.progress.at(-1)).toMatchObject({ doing: 'acting', steps: 3, title: 'Step 3' });
+  });
+
+  it('reports a step that did not go through, and goes on where the server says', async () => {
+    const w = world([act(1), act(2), over('failed')], {
+      page: (request) =>
+        request.probe
+          ? { state: 'done', message: null, ref: 'e1' }
+          : { state: 'failed', message: 'Something else covers it', ref: 'e1' },
+    });
+    expect(await w.run).toMatchObject({ status: 'failed', steps: 2 });
+    expect(w.reports[0]).toMatchObject({
+      seq: 1,
+      state: 'failed',
+      message: 'Something else covers it',
+    });
+  });
+
+  it('waits for the person before a step that commits them, and does nothing on "no"', async () => {
+    const submit = act(1, { target: target('Submit proposal') });
+    const agreed = world([submit, over()], { answers: (now) => (now >= 3_000 ? 'yes' : null) });
+    expect(await agreed.run).toMatchObject({ status: 'done' });
+    expect(agreed.progress.find((p) => p.waitingForYou)).toMatchObject({
+      canDecline: true,
+      ask: 'The agent is about to click button “Submit proposal”. Nothing is done until you agree',
+    });
+    expect(agreed.requests.filter((r) => !r.probe)).toHaveLength(1);
+    expect(agreed.reports[0]).toMatchObject({ state: 'done' });
+
+    const declined = world([submit, over()], { answers: () => 'no' });
+    await declined.run;
+    expect(declined.requests).toEqual([]);
+    expect(declined.reports[0]).toMatchObject({ state: 'failed', message: 'You declined' });
+
+    // Nobody there: it counts as "no", never as "yes".
+    const alone = world([submit, over()]);
+    await alone.run;
+    expect(alone.requests).toEqual([]);
+    expect(alone.reports[0]).toMatchObject({ state: 'failed', message: 'Nobody agreed in time' });
+  });
+
+  it('never shows the text it is about to type in the question', async () => {
+    const w = world(
+      [
+        act(1, {
+          kind: 'type',
+          value: 'my cover letter',
+          confirm: true,
+          target: { kind: 'textarea', label: 'Cover letter' },
+        }),
+        over(),
+      ],
+      { answers: () => 'yes' },
+    );
+    await w.run;
+    const asked = w.progress.find((p) => p.waitingForYou)?.ask ?? '';
+    expect(asked).toContain('type 15 characters into textarea “Cover letter”');
+    expect(asked).not.toContain('my cover letter');
+  });
+
+  it('puts a question to the person and waits for them', async () => {
+    const w = world(
+      [act(1, { kind: 'ask', target: null, message: 'This job fits: have a look' }), over()],
+      { answers: (now) => (now >= 5_000 ? 'yes' : null) },
+    );
+    expect(await w.run).toMatchObject({ status: 'done', steps: 1 });
+    expect(w.progress.find((p) => p.waitingForYou)?.ask).toBe('This job fits: have a look');
+    expect(w.reports[0]).toMatchObject({ seq: 1, state: 'done', message: 'You agreed' });
+    expect(w.requests).toEqual([]);
+  });
+
+  it('reads the fields that have a place on the page and sends the page for the others', async () => {
+    const fields = [
+      { name: 'title', label: 'Title', target: { kind: 'other', text: 'Job title' } },
+      { name: 'budget', label: 'Budget', target: null },
+    ];
+    const w = world([act(1, { kind: 'read', target: null, fields }), over()], {
+      read: (request) => {
+        expect(request.fields.map((f) => f.name)).toEqual(['title']);
+        return { title: 'Build a dashboard' };
+      },
+    });
+    await w.run;
+    expect(w.published()).toBe(1);
+    expect(w.reports[0]).toMatchObject({
+      state: 'done',
+      values: JSON.stringify({ title: 'Build a dashboard' }),
+      message: 'Read title',
+    });
+
+    // Everything has a place and was found: the page need not be sent.
+    const placed = world([act(1, { kind: 'read', target: null, fields: [fields[0]] }), over()], {
+      read: () => ({ title: 'Build a dashboard' }),
+    });
+    await placed.run;
+    expect(placed.published()).toBe(0);
+  });
+
+  it('rests as long as the server says, asking again from time to time', async () => {
+    const rest = act(0, { kind: 'rest', seconds: 300, target: null, title: 'Rest' });
+    const w = world([rest, rest, act(0, { kind: 'think', target: null }), act(1), over()]);
+    expect(await w.run).toMatchObject({ status: 'done', steps: 1 });
+    expect(w.sleeps.slice(0, 3)).toEqual([
+      PAGE_AGENT_RUN.restPollMs,
+      PAGE_AGENT_RUN.restPollMs,
+      PAGE_AGENT_RUN.thinkMs,
+    ]);
+    expect(w.progress[0]).toMatchObject({ doing: 'resting', title: 'Rest' });
+    expect(w.progress[0]?.restUntil).toBe(new Date(300_000).toISOString());
+    expect(w.progress[2]).toMatchObject({ doing: 'thinking' });
+  });
+
+  it('stops when the person stops it, when the server does, and when the server is gone', async () => {
+    const stopped = world([act(1), act(2), over()], {
+      halted: (now) => (now > 0 ? 'Stopped in the extension' : null),
+    });
+    expect(await stopped.run).toEqual({
+      status: 'stopped',
+      message: 'Stopped in the extension',
+      // The second action was handed over, and not done.
+      steps: 2,
+    });
+    expect(stopped.reports).toHaveLength(1);
+    expect(stopped.requests.filter((r) => !r.probe)).toHaveLength(1);
+
+    const remote = world([act(1), act(2), over()], { report: () => false });
+    expect(await remote.run).toMatchObject({
+      status: 'stopped',
+      message: 'Stopped from the web app',
+    });
+    expect(remote.requests.filter((r) => !r.probe)).toHaveLength(1);
+
+    const gone = world([act(1)], { next: () => new Error('offline') });
+    expect(await gone.run).toEqual({
+      status: 'stopped',
+      message: 'Lost contact with the server: offline',
+      steps: 0,
+    });
+    expect(gone.requests).toEqual([]);
+  });
+
+  it('does nothing with an action it does not know', async () => {
+    const w = world([act(1, { kind: 'evaluate' })]);
+    const outcome = await w.run;
+    expect(outcome.status).toBe('failed');
+    expect(outcome.message).toContain('does not know');
+    expect(w.requests).toEqual([]);
+    expect(w.reports).toEqual([]);
+  });
+});

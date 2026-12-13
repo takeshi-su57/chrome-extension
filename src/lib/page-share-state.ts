@@ -1,5 +1,6 @@
 import { storage } from 'wxt/utils/storage';
 
+import type { PageAgentRunState } from './page-agent-run';
 import type { PageReplayState } from './page-replay';
 
 /** The side panel's "Share pages" switch. Kept across restarts (this device only). */
@@ -91,5 +92,15 @@ export const pageRecordingItem = storage.defineItem<PageRecordingState | null>(
 export const pageReplayItem = storage.defineItem<PageReplayState | null>('session:pageReplay', {
   fallback: null,
 });
+
+/**
+ * The run of a guided workflow in progress on the shared page, or how the
+ * last one ended. Memory only, like a replay: it does not survive a worker
+ * restart and never resumes by itself.
+ */
+export const pageAgentRunItem = storage.defineItem<PageAgentRunState | null>(
+  'session:pageAgentRun',
+  { fallback: null },
+);
 
 export const ALL_SITES = { origins: ['<all_urls>'] };

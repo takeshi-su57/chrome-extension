@@ -18,7 +18,10 @@ The LuckyPlans platform in the browser. Later it will be the platform's eyes
   a check after each step (started from the web app; needs page control),
 - run a workflow one of your browser agents learned from several recordings,
   the same way; when a step does not fit the page and you allowed it, the
-  workflow analyst suggests another element and you agree with Continue.
+  workflow analyst suggests another element and you agree with Continue,
+- run a workflow you taught one of your agents step by step: the extension
+  does one step at a time, shows each, reads the fields you named, and waits
+  for your Continue before anything that submits, sends, pays or deletes.
 
 What sharing, page control, recording and replay send, and what they never do:
 [SECURITY.md](SECURITY.md).
