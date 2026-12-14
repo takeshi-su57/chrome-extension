@@ -52,6 +52,12 @@ is a lot of power, so these rules hold from the first commit.
   it on; turning it on first asks Chrome for `<all_urls>`. The switch is kept
   in `storage.local` (`pageSharing`), so sharing resumes after a browser or
   worker restart until the user turns it off.
+- Each publish names this browser: a random id made once and kept in
+  `storage.local` (`browserId`, never synced), and the name the person gives
+  it in the side panel (`browserLabel`, default "Chrome on <OS>"). One person
+  signed in on several browsers is then several shares, and the server sends
+  each command to the one browser it is for. The id is not a credential: the
+  sign-in token says whose browser it is.
 - Only while the switch is on, every 5 seconds and when tabs or windows
   change, the background sends to the signed-in LuckyPlans server: the open
   tabs of normal windows (title, address, favicon address), and for the

@@ -166,6 +166,14 @@ describe('buildPublish', () => {
     expect(out.sent).toBe('x');
   });
 
+  it('stop message names the browser that stopped', () => {
+    expect(stopPublish('0.3.1', { browserId: 'b1b1b1b1', browserLabel: 'Home' })).toMatchObject({
+      browserId: 'b1b1b1b1',
+      browserLabel: 'Home',
+      sharing: false,
+    });
+  });
+
   it('stop message clears everything', () => {
     expect(stopPublish('0.3.1')).toEqual({
       sharing: false,
@@ -293,7 +301,14 @@ describe('page elements in a publish', () => {
       null,
     ).input;
     full.controlAllowed = true;
-    expect(forServer(full, 'control')).toBe(full);
+    full.browserId = 'b1b1b1b1';
+    full.browserLabel = 'Work laptop';
+    expect(forServer(full, 'browsers')).toBe(full);
+    // A server that keeps one share per person: no browser id.
+    const control = forServer(full, 'control');
+    expect(control).not.toHaveProperty('browserId');
+    expect(control).not.toHaveProperty('browserLabel');
+    expect(control).toEqual({ ...full, browserId: undefined, browserLabel: undefined });
     // A server with page elements but no page control (extension 0.5's server).
     const mid = forServer(full, 'elements');
     expect(mid.controlAllowed).toBeUndefined();
@@ -301,6 +316,7 @@ describe('page elements in a publish', () => {
     expect(mid.snapshot).not.toHaveProperty('scrollY');
     expect(mid.snapshot?.elements).toEqual([element]);
     // A server before page elements.
+    expect(forServer(full, 'legacy')).not.toHaveProperty('browserId');
     expect(forServer(full, 'legacy').snapshot).toEqual({
       tabId: 1,
       url: 'https://example.com/',

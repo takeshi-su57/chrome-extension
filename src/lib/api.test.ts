@@ -83,6 +83,28 @@ describe('browser share commands', () => {
     ).resolves.toEqual([command]);
     const [, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
     expect(new Headers(init.headers).get('authorization')).toBe('Bearer jwt');
+    expect(JSON.parse(init.body as string)).toMatchObject({ variables: {} });
+  });
+
+  it('asks only for this browser’s commands from a server that tells browsers apart', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(Response.json({ data: { pendingBrowserShareCommands: [] } }));
+    await pendingBrowserShareCommands(
+      'https://api.example.com',
+      'jwt',
+      'browsers',
+      fetchImpl,
+      'b1',
+    );
+    const [, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string) as { query: string; variables: unknown };
+    expect(body.query).toContain('pendingBrowserShareCommands(browserId: $browserId)');
+    expect(body.variables).toEqual({ browserId: 'b1' });
+    expect(browserShareCommandsSubscription('browsers')).toContain(
+      'browserShareCommands(browserId: $browserId)',
+    );
+    expect(browserShareCommandsSubscription('control')).not.toContain('browserId');
   });
 
   it('answers a command, and throws the server’s message when refused', async () => {
@@ -109,6 +131,7 @@ describe('browser share commands', () => {
     expect(isUnknownToServer('Cannot query field "id" on type "BrowserShareCommand".')).toBe(true);
     expect(isUnknownToServer('Unauthorized')).toBe(false);
     expect(browserShareCommandsSubscription()).toContain('targetText value pageId');
+    expect(browserShareCommandsSubscription('control')).toContain('targetText value pageId');
     expect(browserShareCommandsSubscription('elements')).toContain('id type tabId ref issuedAt');
     expect(browserShareCommandsSubscription('elements')).not.toContain('pageId');
     expect(browserShareCommandsSubscription('legacy')).not.toMatch(/\bid\b|\bref\b/);

@@ -131,6 +131,7 @@ src/
     messaging.ts        typed message protocol between contexts
     api.ts              GraphQL calls to the LuckyPlans API (sign-in, subscription)
     session.ts          the signed-in session (token) in storage.local
+    browser-identity.ts this browser's id and name (one person may share from several)
     status-stream.ts    WebSocket subscription to the server's status feed
     stream-protocol.ts  messages on the side panel <-> background stream port
     settings.ts         typed storage items (server URL) and validation

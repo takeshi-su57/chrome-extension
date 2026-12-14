@@ -11,6 +11,7 @@ import {
   graphqlWsUrl,
   isRecordingClosed,
   isUnknownToServer,
+  knows,
   pendingBrowserShareCommands,
   publishBrowserShare,
   browserReplayRepair,
@@ -26,6 +27,7 @@ import {
   type PublishBrowserShareInput,
   type ServerLevel,
 } from './api';
+import { browserId, browserIdentity } from './browser-identity';
 import {
   callPageAgent,
   looksLikeSecret,
@@ -133,7 +135,7 @@ export class PageShareController {
   private queue: Promise<void> = Promise.resolve();
   private readonly budget = new ActionBudget();
   /** What this server knows; steps down when it refuses a newer field or operation. */
-  private level: ServerLevel = 'control';
+  private level: ServerLevel = 'browsers';
   private readonly version = browser.runtime.getManifest().version;
   /** Recorded events not sent yet (memory only: a worker restart loses the last moments). */
   private readonly recorded = new RecordingQueue();
@@ -158,7 +160,7 @@ export class PageShareController {
     this.lastSent = null; // the first publish always carries the capture
     this.followTabId = null;
     this.sharedTabId = null;
-    this.level = 'control';
+    this.level = 'browsers';
     void this.setStatus({ on: true, error: null });
     this.schedule(0);
     this.timer = setInterval(() => {
@@ -185,7 +187,7 @@ export class PageShareController {
       await publishBrowserShare(
         session.serverUrl,
         session.accessToken,
-        stopPublish(this.version),
+        forServer(stopPublish(this.version, await browserIdentity()), this.level),
       ).catch(() => undefined);
     }
     await pageShareStatusItem.setValue(null);
@@ -214,7 +216,7 @@ export class PageShareController {
   onSessionChanged() {
     this.closeCommands();
     this.lastSent = null;
-    this.level = 'control';
+    this.level = 'browsers';
     this.onBrowserEvent();
   }
 
@@ -272,7 +274,8 @@ export class PageShareController {
       });
       return;
     }
-    this.ensureCommands(session);
+    const identity = await browserIdentity();
+    this.ensureCommands(session, identity.browserId);
 
     const allSites = await browser.permissions.contains(ALL_SITES);
     const focused = await browser.windows
@@ -316,7 +319,7 @@ export class PageShareController {
       lastSent: this.lastSent,
     });
     try {
-      await this.send(session, input);
+      await this.send(session, { ...identity, ...input });
       this.lastSent = sent;
       await this.setStatus({
         sharedTitle: shared?.title ?? null,
@@ -337,7 +340,7 @@ export class PageShareController {
       });
       return;
     }
-    await this.pollCommands(session);
+    await this.pollCommands(session, identity.browserId);
   }
 
   /** Publishes; an older server gets the capture as it knows it from then on. */
@@ -365,13 +368,15 @@ export class PageShareController {
   }
 
   /** Commands the push channel did not deliver. Best effort: the next publish asks again. */
-  private async pollCommands(session: Session) {
+  private async pollCommands(session: Session, browserId: string) {
     if (this.level === 'legacy') return;
     try {
       const pending = await pendingBrowserShareCommands(
         session.serverUrl,
         session.accessToken,
         this.level,
+        fetch,
+        browserId,
       );
       for (const command of pending) this.onCommand(command);
     } catch (err) {
@@ -437,8 +442,8 @@ export class PageShareController {
     };
   }
 
-  private ensureCommands(session: Session) {
-    const key = `${session.serverUrl}|${session.accessToken}`;
+  private ensureCommands(session: Session, browserId: string) {
+    const key = `${session.serverUrl}|${session.accessToken}|${browserId}`;
     if (this.commands?.key === key) return;
     this.closeCommands();
     const client = createClient({
@@ -457,7 +462,11 @@ export class PageShareController {
     });
     const listen = (level: ServerLevel) => {
       client.subscribe<{ browserShareCommands: BrowserShareCommand }>(
-        { query: browserShareCommandsSubscription(level) },
+        {
+          query: browserShareCommandsSubscription(level),
+          // Only this browser's commands: another browser of the same person hears its own.
+          variables: level === 'browsers' ? { browserId } : {},
+        },
         {
           next: ({ data }) => {
             if (data?.browserShareCommands) this.onCommand(data.browserShareCommands);
@@ -518,7 +527,7 @@ export class PageShareController {
           id: command.id,
           ok: result.ok,
           message: result.message,
-          ...(this.level === 'control' ? { ref: result.ref } : {}),
+          ...(knows(this.level, 'control') ? { ref: result.ref } : {}),
         }).catch(() => undefined);
     }
     // Pause last: the answer above still goes out while the switch is on.
@@ -934,6 +943,8 @@ export class PageShareController {
       started = await startBrowserRecording(session.serverUrl, session.accessToken, {
         title: cleanTitle(title) || null,
         extensionVersion: this.version,
+        // Frames come from this browser's share; an older server does not know the field.
+        ...(this.level === 'browsers' ? { browserId: await browserId() } : {}),
       });
     } catch (err) {
       const text = message(err);
