@@ -45,6 +45,11 @@ export interface RunDeps extends Pick<
     values: string | null;
     url: string | null;
   }): Promise<boolean>;
+  /**
+   * Switches to the open tab whose address or title holds `match`, and works
+   * in it from then on (it becomes the shared tab). Null when none matches.
+   */
+  switchTab(match: string): Promise<{ url: string | null; title: string | null } | null>;
   /** Reads fields from the page, shown as it reads. Throws when the page cannot be reached. */
   read(request: PageReadRequest): Promise<PageReadResult | null>;
   /** Sends the page as it is now to the server (it reads the other fields from that). */
@@ -165,6 +170,7 @@ async function perform(action: RunAction, deps: RunDeps): Promise<Performed> {
     );
   }
   if (action.kind === 'read') return read(action, deps);
+  if (action.kind === 'tab') return switchTab(action.value ?? '', deps);
   if (action.confirm) {
     const agreed = await person(
       `The agent is about to ${words(action)}. Nothing is done until you agree`,
@@ -208,6 +214,17 @@ function words(action: RunAction): string {
   }
   if (action.kind === 'select') return `choose “${(action.value ?? '').slice(0, 60)}” in ${on}`;
   return `press ${action.value ?? 'a key'} on ${on}`;
+}
+
+/** Switches to an open tab; none that matches is a failed step (the graph may then open the page). */
+async function switchTab(match: string, deps: RunDeps): Promise<Performed> {
+  try {
+    const tab = await deps.switchTab(match);
+    if (!tab) return { ok: false, message: `No open tab shows “${match.slice(0, 80)}”` };
+    return { ok: true, message: `Switched to ${tab.title || tab.url || 'the tab'}` };
+  } catch (err) {
+    return { ok: false, message: `Could not switch tabs: ${text(err)}` };
+  }
 }
 
 /** Puts a question to the person and waits for Continue or "not this one". */

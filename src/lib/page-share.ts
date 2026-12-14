@@ -121,6 +121,35 @@ export function isLuckyPlansApp(tab: TabLike): boolean {
 }
 
 /**
+ * The open tab a run's `tab` step switches to: an ordinary web page (never
+ * LuckyPlans itself) whose address or title holds `match`, case ignored.
+ * The shared tab when it matches (nothing to switch), else the one in view
+ * in the focused window, else one in view, else the first. Null: none.
+ */
+export function findTab<T extends TabLike>(
+  tabs: T[],
+  match: string,
+  sharedId: number | null,
+  focusedWindowId: number | null | undefined,
+): T | null {
+  const words = match.trim().toLowerCase();
+  if (!words) return null;
+  const fits = tabs.filter((t) => {
+    if (t.id === undefined || isLuckyPlansApp(t)) return false;
+    const url = t.url || t.pendingUrl || '';
+    if (!/^https?:\/\//i.test(url) || restrictedReason(url)) return false;
+    return `${url} ${t.title ?? ''}`.toLowerCase().includes(words);
+  });
+  return (
+    fits.find((t) => t.id === sharedId) ??
+    fits.find((t) => t.active && t.windowId === focusedWindowId) ??
+    fits.find((t) => t.active) ??
+    fits[0] ??
+    null
+  );
+}
+
+/**
  * Which tab to share: the last tab the person switched to (or the web app
  * picked) that is not LuckyPlans itself. `follow` is the tab id to remember
  * for next time. `visible` is false when that tab is behind another one in its
