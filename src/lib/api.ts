@@ -128,6 +128,10 @@ export interface BrowserSnapshotInput {
 }
 
 export interface PublishBrowserShareInput {
+  /** Which of the person's browsers this is (browser-identity.ts). */
+  browserId?: string;
+  /** What the person calls this browser. */
+  browserLabel?: string;
   sharing: boolean;
   extensionVersion?: string | null;
   sharedTabId?: number | null;
@@ -213,49 +217,62 @@ export interface BrowserShareCommand {
 }
 
 /**
- * What a server knows, newest first: page control, command ids and element
- * refs (extension 0.5), or neither. The extension starts at the top and steps
- * down when the server refuses a field.
+ * What a server knows, newest first: several browsers of one person (each
+ * names itself), page control, command ids and element refs (extension 0.5),
+ * or neither. The extension starts at the top and steps down when the server
+ * refuses a field.
  */
-export const SERVER_LEVELS = ['control', 'elements', 'legacy'] as const;
+export const SERVER_LEVELS = ['browsers', 'control', 'elements', 'legacy'] as const;
 export type ServerLevel = (typeof SERVER_LEVELS)[number];
 
+/** The server knows at least `wanted`. */
+export const knows = (level: ServerLevel, wanted: ServerLevel) =>
+  SERVER_LEVELS.indexOf(level) <= SERVER_LEVELS.indexOf(wanted);
+
+const CONTROL_FIELDS =
+  'id type tabId ref x y targetText value pageId scrollX scrollY expect issuedAt';
 const COMMAND_FIELDS: Record<ServerLevel, string> = {
-  control: 'id type tabId ref x y targetText value pageId scrollX scrollY expect issuedAt',
+  browsers: CONTROL_FIELDS,
+  control: CONTROL_FIELDS,
   elements: 'id type tabId ref issuedAt',
   legacy: 'type tabId issuedAt',
 };
 
-export function browserShareCommandsSubscription(level: ServerLevel = 'control'): string {
-  return /* GraphQL */ `
-  subscription BrowserShareCommands {
-    browserShareCommands {
+/** Only this browser's commands, from a server that tells browsers apart. */
+const commandsOf = (operation: string, field: string, level: ServerLevel) =>
+  level === 'browsers'
+    ? /* GraphQL */ `
+  ${operation}($browserId: String) {
+    ${field}(browserId: $browserId) {
+      ${COMMAND_FIELDS[level]}
+    }
+  }
+`
+    : /* GraphQL */ `
+  ${operation} {
+    ${field} {
       ${COMMAND_FIELDS[level]}
     }
   }
 `;
-}
 
-const pendingQuery = (level: ServerLevel) => /* GraphQL */ `
-  query PendingBrowserShareCommands {
-    pendingBrowserShareCommands {
-      ${COMMAND_FIELDS[level]}
-    }
-  }
-`;
+export function browserShareCommandsSubscription(level: ServerLevel = 'browsers'): string {
+  return commandsOf('subscription BrowserShareCommands', 'browserShareCommands', level);
+}
 
 /** Commands the server still waits on: the same ones the subscription pushes, for when it is down. */
 export async function pendingBrowserShareCommands(
   serverUrl: string,
   accessToken: string,
-  level: ServerLevel = 'control',
+  level: ServerLevel = 'browsers',
   fetchImpl: typeof fetch = fetch,
+  browserId?: string,
 ): Promise<BrowserShareCommand[]> {
   const data = await graphqlCall<{ pendingBrowserShareCommands: BrowserShareCommand[] }>(
     serverUrl,
     accessToken,
-    pendingQuery(level),
-    {},
+    commandsOf('query PendingBrowserShareCommands', 'pendingBrowserShareCommands', level),
+    level === 'browsers' ? { browserId } : {},
     fetchImpl,
   );
   return data.pendingBrowserShareCommands;
@@ -335,7 +352,7 @@ const START_BROWSER_RECORDING = /* GraphQL */ `
 export async function startBrowserRecording(
   serverUrl: string,
   accessToken: string,
-  input: { title?: string | null; extensionVersion?: string | null },
+  input: { title?: string | null; extensionVersion?: string | null; browserId?: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<BrowserRecordingStarted> {
   const data = await graphqlCall<{ startBrowserRecording: BrowserRecordingStarted }>(

@@ -230,8 +230,12 @@ export function forServer(
   input: PublishBrowserShareInput,
   level: ServerLevel,
 ): PublishBrowserShareInput {
-  if (level === 'control') return input;
-  const out = { ...input };
+  if (level === 'browsers') return input;
+  const named = { ...input };
+  delete named.browserId;
+  delete named.browserLabel;
+  if (level === 'control') return named;
+  const out = { ...named };
   delete out.controlAllowed;
   if (!input.snapshot) return out;
   const snapshot = { ...input.snapshot };
@@ -340,6 +344,16 @@ export class ActionBudget {
 }
 
 /** The "stopped sharing" message: the server forgets the capture. */
-export function stopPublish(version: string): PublishBrowserShareInput {
-  return { sharing: false, extensionVersion: version, sharedTabId: null, problem: null, tabs: [] };
+export function stopPublish(
+  version: string,
+  identity: { browserId: string; browserLabel: string } | null = null,
+): PublishBrowserShareInput {
+  return {
+    ...identity,
+    sharing: false,
+    extensionVersion: version,
+    sharedTabId: null,
+    problem: null,
+    tabs: [],
+  };
 }

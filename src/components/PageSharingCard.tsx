@@ -3,6 +3,12 @@ import { browser } from 'wxt/browser';
 
 import { Card, Fold, SwitchRow } from '@/components/ui';
 import {
+  browserLabelItem,
+  cleanBrowserLabel,
+  defaultBrowserLabel,
+  MAX_BROWSER_LABEL_CHARS,
+} from '@/lib/browser-identity';
+import {
   ALL_SITES,
   pageControlItem,
   pageControlLogItem,
@@ -14,6 +20,46 @@ import {
 
 function timeOf(iso: string | null): string {
   return iso ? new Date(iso).toLocaleTimeString() : '—';
+}
+
+/**
+ * What this browser is called in LuckyPlans. Admins see it beside your name
+ * when you are signed in on more than one browser, to pick the right one.
+ */
+function BrowserName() {
+  const [saved, setSaved] = useState('');
+  const [draft, setDraft] = useState<string | null>(null);
+  useEffect(() => {
+    void browserLabelItem.getValue().then(setSaved);
+    return browserLabelItem.watch(setSaved);
+  }, []);
+  async function save() {
+    if (draft === null) return;
+    await browserLabelItem.setValue(cleanBrowserLabel(draft));
+    setDraft(null);
+  }
+  return (
+    <label className="block">
+      <span className="block text-sm font-medium">Name of this browser</span>
+      <span className="block text-neutral-500">
+        Tells it apart when you use LuckyPlans in more than one browser.
+      </span>
+      <input
+        type="text"
+        value={draft ?? saved}
+        placeholder={defaultBrowserLabel()}
+        maxLength={MAX_BROWSER_LABEL_CHARS}
+        onChange={(e) => {
+          setDraft(e.target.value);
+        }}
+        onBlur={() => void save()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur();
+        }}
+        className="mt-1 w-full rounded-md border border-neutral-300 bg-transparent px-2 py-1 dark:border-neutral-700"
+      />
+    </label>
+  );
 }
 
 /** The two switches, read and kept in step with storage. */
@@ -101,6 +147,7 @@ export function PageSharingCard({ agentsUrl }: { agentsUrl: string | null }) {
           warn
           onChange={() => void pageControlItem.setValue(!control)}
         />
+        <BrowserName />
       </div>
 
       {on ? (
