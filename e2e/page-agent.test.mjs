@@ -98,7 +98,7 @@ test('outlines anything: by text, by a point of the screenshot, by ref', async (
     const s = getComputedStyle(el);
     return `${s.outlineColor} ${s.outlineStyle} ${s.outlineWidth}`;
   });
-  assert.equal(style, 'rgb(245, 158, 11) solid 3px');
+  assert.equal(style, 'rgb(217, 119, 87) solid 3px');
   const capture = await extract();
   assert.equal(capture.highlightedRef, byText.ref);
   assert.equal(named(capture, '1,204.50 USD').kind, 'other');
