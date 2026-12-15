@@ -112,6 +112,8 @@ before(async () => {
       } else if (query.includes('pendingBrowserShareCommands')) {
         const answered = new Set(seen.reports.map((r) => r.id));
         data = { pendingBrowserShareCommands: queue.filter((c) => !answered.has(c.id)) };
+      } else if (query.includes('browserControlLook')) {
+        data = { browserControlLook: { color: '#3366ff', pace: 'normal', captions: true } };
       } else if (query.includes('reportBrowserShareCommand')) {
         seen.reports.push(variables.input);
         data = { reportBrowserShareCommand: true };
@@ -312,6 +314,68 @@ test('a reload makes a new page: commands for the old one are refused', async ()
   assert.match(fresh.pageId, /^[0-9a-f]{12}$/);
 });
 
+const framed = () =>
+  page.$eval('html', (el) => Boolean(el.querySelector('[data-luckyplans-frame]')));
+/** Where the Stop button is: the only part of the frame that takes a click (its shadow root is closed). */
+const stopButton = () =>
+  page.evaluate(() => {
+    const y = innerHeight - 34;
+    for (let x = 0; x < innerWidth; x += 4)
+      if (document.elementFromPoint(x, y)?.hasAttribute('data-luckyplans-frame'))
+        return { x: x + 10, y };
+    return null;
+  });
+
+test('a page that may be controlled wears the frame, also after a reload, in the colour admins chose', async () => {
+  await waitFor('the frame', framed);
+  await page.reload();
+  await waitFor('the frame on the new document', framed, 4_000);
+  // Nothing is being done: no Stop bar over the page, and the frame takes no clicks.
+  await waitFor('the bar to go', async () => !(await stopButton()));
+
+  const capture = await waitFor('its capture', async () => {
+    const now = lastCapture();
+    return now.pageId && now.title === 'Sign up' && now;
+  });
+  const name = capture.elements.find((e) => e.label === 'Name');
+  const typed = await command({ type: 'type', ref: name.ref, value: 'x', targetText: null });
+  assert.equal(typed.ok, true, typed.message);
+  const stroke = await page.$eval('[data-luckyplans-cursor] path', (el) => el.getAttribute('fill'));
+  assert.equal(stroke, '#3366ff');
+});
+
+test('Stop on the page ends what is being done and turns control off', async () => {
+  const capture = lastCapture();
+  const name = capture.elements.find((e) => e.label === 'Name');
+  const text = 'a long text that takes a while to type out, key by key, on this page';
+  const typing = command({ type: 'type', ref: name.ref, value: text });
+  const at = await waitFor('the Stop button', stopButton);
+  const value = () => page.$eval('[name=full_name]', (el) => el.value);
+  await waitFor('typing to begin', async () => (await value()).startsWith('a long'));
+  if (process.env.E2E_SHOTS)
+    await page.screenshot({ path: `${process.env.E2E_SHOTS}/working.png` });
+
+  // A script of the page cannot press it: only a real click counts.
+  await page.evaluate(() => document.querySelector('[data-luckyplans-frame]').click());
+  const before = await value();
+  await waitFor('typing to go on', async () => (await value()).length > before.length);
+
+  await page.mouse.click(at.x, at.y);
+  const answer = await typing;
+  assert.equal(answer.ok, false);
+  assert.match(answer.message, /Stopped by the person/);
+  assert.notEqual(await value(), text);
+  await waitFor('control to go off', async () => {
+    const stored = await worker.evaluate(() => chrome.storage.local.get('pageControl'));
+    return stored.pageControl === false;
+  });
+  await waitFor('the frame to go', async () => !(await framed()));
+
+  await setStorage('local', { pageControl: true });
+  await waitFor('the frame again', framed);
+  if (process.env.E2E_SHOTS) await page.screenshot({ path: `${process.env.E2E_SHOTS}/idle.png` });
+});
+
 test('every command ran once, and control ends when sharing does', async () => {
   const ids = seen.reports.map((r) => r.id);
   assert.equal(new Set(ids).size, ids.length);
@@ -323,6 +387,7 @@ test('every command ran once, and control ends when sharing does', async () => {
     return stored.pageControl === false;
   });
   assert.equal(control, true);
+  await waitFor('the frame to go', async () => !(await framed()));
   assert.equal(seen.unauthorised, 0);
   assert.deepEqual(seen.invalid, [], 'operations the real server schema refuses');
 });

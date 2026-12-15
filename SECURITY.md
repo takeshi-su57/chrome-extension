@@ -168,13 +168,26 @@ Whatever acts on the page on request (page control, a replay, a workflow
 run) is shown to the person at the browser as it happens, so nothing on
 their page moves without them seeing what and why.
 
+- **A frame and a Stop button.** For as long as "Allow page control" is on, the
+  shared tab wears a coloured frame, put back within seconds on a page that
+  loads anew or removes it; no other tab has one. While something is being
+  done the frame pulses and a bar at the bottom offers **Stop**. Stop ends the
+  replay or run, drops the action on its way (also in the middle of typing)
+  and turns "Allow page control" off. It sits in a closed shadow root and
+  takes only a real click; a page that hid it could at most keep the person
+  from stopping there, and the side panel's switch does the same. A page's own
+  modal dialog covers it: use the side panel then. The frame goes by itself
+  20 seconds after the extension stopped renewing it. Admins choose the
+  colour, the cursor's pace and whether it has captions in the web app
+  (Extension, Rules & skills); that the frame and Stop are there is not a
+  setting. Screenshots show the frame, still and without the bar.
 - **A drawn cursor.** Before a click, typed text, a selection or a key
   press, a cursor drawn by the extension travels to the element along a
-  curve, with a caption next to it: what is about to be done, or the reason
+  gentle arc, with a caption next to it: what is about to be done, or the reason
   the server gave. A ring shows where it acted. It is a picture on the page:
   the person's own pointer is never moved or captured, the cursor and its
   parts never take a click (`pointer-events: none`), and it fades after six
-  seconds without an action.
+  seconds without an action, or stays in place during a run.
 - **A person's pace.** The page scrolls smoothly to the element, the cursor
   takes about as long as a hand would for the distance, rests, and text is
   typed key by key (`PAGE_PACE` in `page-agent.ts`; a long text in at most

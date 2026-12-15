@@ -294,6 +294,30 @@ export async function reportBrowserShareCommand(
   await graphqlCall(serverUrl, accessToken, REPORT_BROWSER_SHARE_COMMAND, { input }, fetchImpl);
 }
 
+/** How a controlled page looks, as admins set it (be docs/browser-playbook.md). Checked by cleanLook. */
+export async function browserControlLook(
+  serverUrl: string,
+  accessToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<unknown> {
+  const data = await graphqlCall<{ browserControlLook: unknown }>(
+    serverUrl,
+    accessToken,
+    /* GraphQL */ `
+      query BrowserControlLook {
+        browserControlLook {
+          color
+          pace
+          captions
+        }
+      }
+    `,
+    {},
+    fetchImpl,
+  );
+  return data.browserControlLook;
+}
+
 // ── Browser recording (be modules/browser-recording) ────────────────────────
 
 /** The element a recorded event was about (page-agent.ts RecordedTarget). */

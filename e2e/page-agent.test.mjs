@@ -98,7 +98,7 @@ test('outlines anything: by text, by a point of the screenshot, by ref', async (
     const s = getComputedStyle(el);
     return `${s.outlineColor} ${s.outlineStyle} ${s.outlineWidth}`;
   });
-  assert.equal(style, 'rgb(245, 158, 11) solid 3px');
+  assert.equal(style, 'rgb(217, 119, 87) solid 3px');
   const capture = await extract();
   assert.equal(capture.highlightedRef, byText.ref);
   assert.equal(named(capture, '1,204.50 USD').kind, 'other');
@@ -293,7 +293,7 @@ test('shown as it happens: a drawn cursor travels there, text is typed key by ke
         // Where the cursor is, while it travels.
         const watch = setInterval(() => {
           const cursor = document.querySelector('[data-luckyplans-cursor]');
-          if (cursor) seen.push(cursor.style.transform);
+          if (cursor) seen.push(getComputedStyle(cursor).transform);
         }, 30);
         const result = await globalThis.__luckyplansAgent.actPaced(r);
         clearInterval(watch);
