@@ -31,6 +31,7 @@ function world(
     halted?: (now: number) => string | null;
     next?: (calls: number) => Error | null;
     report?: (seq: number) => boolean;
+    tabs?: { url: string; title: string }[];
   } = {},
 ) {
   let now = 0;
@@ -43,6 +44,7 @@ function world(
   const progress: Partial<PageAgentRunState>[] = [];
   const sleeps: number[] = [];
   let published = 0;
+  const switched: string[] = [];
   let pending: 'yes' | 'no' | null = null;
   const run = runAgentRun({
     now: () => now,
@@ -80,6 +82,12 @@ function world(
       at += 1;
       return Promise.resolve(options.report?.(input.seq) ?? true);
     },
+    switchTab: (match) => {
+      switched.push(match);
+      const tab = (options.tabs ?? []).find((t) => t.url.includes(match)) ?? null;
+      if (tab) opened = tab.url;
+      return Promise.resolve(tab);
+    },
     read: (request) => Promise.resolve({ values: options.read?.(request) ?? {}, missing: [] }),
     publish: () => {
       published += 1;
@@ -95,7 +103,7 @@ function world(
       return said;
     },
   });
-  return { run, reports, requests, progress, sleeps, published: () => published };
+  return { run, reports, requests, progress, sleeps, switched, published: () => published };
 }
 
 describe('runAgentRun', () => {
@@ -122,6 +130,28 @@ describe('runAgentRun', () => {
     // A pause between two actions.
     expect(w.sleeps.filter((ms) => ms === PAGE_AGENT_RUN.stepGapMs[0])).toHaveLength(2);
     expect(w.progress.at(-1)).toMatchObject({ doing: 'acting', steps: 3, title: 'Step 3' });
+  });
+
+  it('switches to a tab already open, and fails the step when none matches', async () => {
+    const tab = (seq: number) => act(seq, { kind: 'tab', value: 'upwork.com', target: null });
+    const w = world([tab(1), tab(2), over()], {
+      tabs: [{ url: 'https://www.upwork.com/nx/find-work/', title: 'Find work' }],
+    });
+    expect(await w.run).toMatchObject({ status: 'done', steps: 2 });
+    expect(w.switched).toEqual(['upwork.com', 'upwork.com']);
+    expect(w.requests).toEqual([]);
+    expect(w.reports[0]).toMatchObject({
+      seq: 1,
+      state: 'done',
+      message: 'Switched to Find work',
+      url: 'https://www.upwork.com/nx/find-work/',
+    });
+    const none = world([tab(1), over('failed')]);
+    await none.run;
+    expect(none.reports[0]).toMatchObject({
+      state: 'failed',
+      message: 'No open tab shows “upwork.com”',
+    });
   });
 
   it('reports a step that did not go through, and goes on where the server says', async () => {

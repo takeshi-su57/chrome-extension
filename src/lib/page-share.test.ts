@@ -19,6 +19,7 @@ import {
   stopPublish,
   toTabInputs,
   type TabLike,
+  findTab,
 } from './page-share';
 
 const tab = (over: Partial<TabLike>): TabLike => ({
@@ -412,5 +413,41 @@ describe('page control commands', () => {
       value: 'ann@example.com',
       expect: 'Email',
     });
+  });
+});
+
+describe('findTab', () => {
+  const tab = (id: number, url: string, more: object = {}) => ({
+    id,
+    windowId: 1,
+    url,
+    title: '',
+    active: false,
+    ...more,
+  });
+  const tabs = [
+    tab(1, 'https://luckyplans.xyz/extension/agents', { title: 'upwork agent', active: true }),
+    tab(2, 'chrome://settings', { title: 'upwork' }),
+    tab(3, 'https://www.upwork.com/nx/find-work/', { title: 'Find work' }),
+    tab(4, 'https://www.upwork.com/ab/proposals', {
+      title: 'Proposals',
+      windowId: 2,
+      active: true,
+    }),
+    tab(5, 'https://mail.example.com/', { title: 'Upwork invite - Mail' }),
+  ];
+
+  it('finds an ordinary web page by its address or title, never LuckyPlans itself', () => {
+    expect(findTab(tabs, 'nx/find-work', null, 1)?.id).toBe(3);
+    expect(findTab(tabs, 'INVITE', null, 1)?.id).toBe(5);
+    expect(findTab(tabs, 'agents', null, 1)).toBeNull();
+    expect(findTab(tabs, 'settings', null, 1)).toBeNull();
+    expect(findTab(tabs, '  ', null, 1)).toBeNull();
+  });
+
+  it('keeps the shared tab when it matches, else takes the one in view', () => {
+    expect(findTab(tabs, 'upwork.com', 3, 1)?.id).toBe(3);
+    expect(findTab(tabs, 'upwork.com', null, 2)?.id).toBe(4);
+    expect(findTab(tabs, 'upwork.com', null, 1)?.id).toBe(4);
   });
 });

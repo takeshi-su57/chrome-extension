@@ -58,6 +58,7 @@ import {
   chooseSharedTab,
   cleanPageText,
   dataUrlBytes,
+  findTab,
   forServer,
   isControlCommand,
   isFreshCommand,
@@ -811,8 +812,10 @@ export class PageShareController {
 
   /** Works through a run on the tab that is shared now, one action at a time, until the server says it is over. */
   private async runAgent(id: string) {
-    const tabId = this.sharedTabId;
-    if (tabId === null || this.agentRun || this.replaying) return;
+    const first = this.sharedTabId;
+    if (first === null || this.agentRun || this.replaying) return;
+    /** The tab the run works in: a `tab` step moves it. */
+    let tabId: number = first;
     const run = { id, tabId, stop: null as string | null, answer: null as 'yes' | 'no' | null };
     this.agentRun = run;
     const state: PageAgentRunState = {
@@ -867,6 +870,26 @@ export class PageShareController {
         // The page changed: show it in the shared view.
         if (!request.probe) this.schedule(600);
         return result;
+      },
+      switchTab: async (match) => {
+        const focused = await browser.windows
+          .getLastFocused({ windowTypes: ['normal'] })
+          .catch(() => null);
+        const tabs = await browser.tabs.query({ windowType: 'normal' });
+        const found = findTab(tabs, match, tabId, focused?.id);
+        if (found?.id === undefined) return null;
+        if (found.id !== tabId || !found.active) {
+          const tab = await browser.tabs.update(found.id, { active: true });
+          if (tab?.windowId !== undefined)
+            await browser.windows.update(tab.windowId, { focused: true });
+        }
+        // The run works there from now on, and it is the tab shared (as share-tab does).
+        tabId = found.id;
+        run.tabId = found.id;
+        this.followTabId = found.id;
+        this.sharedTabId = found.id;
+        this.schedule(100);
+        return { url: found.url ?? null, title: found.title ?? null };
       },
       read: (request) => this.callAgent<PageReadResult>(tabId, 'read', request),
       publish: () => this.publishNow(),

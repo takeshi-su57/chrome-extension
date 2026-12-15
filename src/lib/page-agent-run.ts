@@ -38,6 +38,7 @@ export const AGENT_RUN_COMMAND = 'agent-run';
 export const PAGE_ACTION_KINDS = ['click', 'type', 'select', 'press'] as const;
 export const RUN_ACTION_KINDS = [
   'open',
+  'tab',
   ...PAGE_ACTION_KINDS,
   'read',
   'ask',
@@ -157,8 +158,9 @@ export function cleanAction(raw: unknown): RunAction | string {
   const acts = (PAGE_ACTION_KINDS as readonly string[]).includes(kind);
   if (kind === 'open' && !isWebAddress(value))
     return 'That step opens something that is not a web address';
+  if (kind === 'tab' && !value) return 'That step does not say which tab to switch to';
   if (acts && !target) return 'That step does not say which element it is about';
-  if ((acts || kind === 'open' || kind === 'read' || kind === 'ask') && seq < 1) {
+  if ((acts || kind === 'open' || kind === 'tab' || kind === 'read' || kind === 'ask') && seq < 1) {
     return 'The server did not say which step this is';
   }
   const fields: RunField[] = [];
@@ -184,7 +186,8 @@ export function cleanAction(raw: unknown): RunAction | string {
     kind,
     title: cut(from.title, PAGE_AGENT_RUN.maxTextChars) ?? kind,
     purpose: cut(from.purpose, PAGE_AGENT_RUN.maxMessageChars),
-    value: kind === 'type' ? (value ?? '') : acts || kind === 'open' ? value : null,
+    value:
+      kind === 'type' ? (value ?? '') : acts || kind === 'open' || kind === 'tab' ? value : null,
     target: acts ? target : null,
     // Never less careful than the server: a control that commits the person always waits for them.
     confirm: acts && (from.confirm === true || looksConsequential(target)),

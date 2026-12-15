@@ -332,8 +332,12 @@ to do, does that **one** action on the shared tab, says what came of it,
 and asks again (`page-agent-run-runner.ts`). Whose and where, consent, and
 every guard of page control are as for a replay. What is particular:
 
-- **What an action is.** One of: open an address, click, type, select,
-  press a key, read named fields, ask the person, rest. `cleanAction` checks
+- **What an action is.** One of: open an address, switch to a tab already
+  open, click, type, select, press a key, read named fields, ask the person,
+  rest. A switch names words the tab's address or title holds; only an
+  ordinary `http(s)` page that is not LuckyPlans itself can be switched to,
+  and it becomes the shared tab (as the web app's tab switch does), so the
+  person sees where the agent works. `cleanAction` checks
   each one before anything is done: only these kinds, only `http(s)`
   addresses, an element only as a description (kind, label, position among
   its likes), every text cut to size. No selector, HTML or code is taken,
