@@ -4,7 +4,7 @@ import { defineBackground } from 'wxt/utils/define-background';
 import { signInWithPassword } from '@/lib/api';
 import { onMessage, type ActionResponse } from '@/lib/messaging';
 import { PageShareController } from '@/lib/page-share-controller';
-import { isRecordedMessage } from '@/lib/page-recording';
+import { isRecordedMessage, STOP_MESSAGE } from '@/lib/page-recording';
 import {
   pageControlItem,
   pageRecordingItem,
@@ -94,9 +94,16 @@ export default defineBackground(() => {
     });
     return true;
   });
+  // The Stop button on the controlled page. Taken only from the shared tab; it can only end things.
+  browser.runtime.onMessage.addListener((message: unknown, sender) => {
+    if ((message as { type?: unknown } | null)?.type === STOP_MESSAGE)
+      void pageShare.onStopPressed(sender);
+  });
   browser.windows.onFocusChanged.addListener(onTabsChanged);
   // The server shows whether control is allowed: tell it at once.
-  pageControlItem.watch(onTabsChanged);
+  pageControlItem.watch(() => {
+    pageShare.onControlChanged();
+  });
   sessionItem.watch(() => {
     pageShare.onSessionChanged();
   });

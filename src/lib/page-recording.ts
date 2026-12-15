@@ -25,6 +25,8 @@ export const PAGE_RECORDING = {
 
 /** The message the page agent's script sends the background for each recorded event. */
 export const RECORDED_MESSAGE = 'luckyplans:recorded';
+/** The person pressed Stop on the controlled page. */
+export const STOP_MESSAGE = 'luckyplans:stop';
 export interface RecordedMessage {
   type: typeof RECORDED_MESSAGE;
   event: RecordedEvent;

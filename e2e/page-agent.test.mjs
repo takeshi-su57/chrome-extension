@@ -293,7 +293,7 @@ test('shown as it happens: a drawn cursor travels there, text is typed key by ke
         // Where the cursor is, while it travels.
         const watch = setInterval(() => {
           const cursor = document.querySelector('[data-luckyplans-cursor]');
-          if (cursor) seen.push(cursor.style.transform);
+          if (cursor) seen.push(getComputedStyle(cursor).transform);
         }, 30);
         const result = await globalThis.__luckyplansAgent.actPaced(r);
         clearInterval(watch);

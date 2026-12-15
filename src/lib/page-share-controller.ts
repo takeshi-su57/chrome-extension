@@ -3,6 +3,7 @@ import { browser, type Browser } from 'wxt/browser';
 
 import {
   appendBrowserRecordingEvents,
+  browserControlLook,
   browserReplayPlan,
   nextBrowserAgentRunAction,
   reportBrowserAgentRun,
@@ -47,6 +48,7 @@ import {
   RecordingQueue,
   type SenderLike,
 } from './page-recording';
+import { cleanLook, DEFAULT_LOOK, type LookRequest } from './page-look';
 import { AGENT_RUN_COMMAND, type PageAgentRunState } from './page-agent-run';
 import { runAgentRun } from './page-agent-run-runner';
 import { cleanPlan, REPLAY_COMMAND, type PageReplayState, type ReplayPlan } from './page-replay';
@@ -155,6 +157,14 @@ export class PageShareController {
     answer: 'yes' | 'no' | null;
   } | null = null;
 
+  /** The tab wearing the frame that says it may be controlled (page-look.ts). */
+  private framedTabId: number | null = null;
+  private look = DEFAULT_LOOK;
+  private lookReadAt = 0;
+  /** An action was just done on request: the page shows "working" until then. */
+  private workingUntil = 0;
+  private looking: Promise<void> = Promise.resolve();
+
   start() {
     if (this.running) return;
     this.running = true;
@@ -164,8 +174,10 @@ export class PageShareController {
     this.level = 'browsers';
     void this.setStatus({ on: true, error: null });
     this.schedule(0);
+    this.lookReadAt = 0;
     this.timer = setInterval(() => {
       this.schedule(0);
+      void this.showLook();
     }, PAGE_SHARE.intervalMs);
   }
 
@@ -182,6 +194,7 @@ export class PageShareController {
     this.closeCommands();
     // Control never outlives sharing: it is turned on again by hand.
     await pageControlItem.setValue(false);
+    await this.showLook();
     const session = await this.session();
     if (session) {
       // Tell the server once, so it forgets the capture.
@@ -194,6 +207,67 @@ export class PageShareController {
     await pageShareStatusItem.setValue(null);
   }
 
+  /** The "Allow page control" switch changed: the page shows it at once. */
+  onControlChanged() {
+    void this.showLook();
+    this.onBrowserEvent();
+  }
+
+  /** The person pressed Stop on the page: whatever is being done ends, and nothing more is done until they allow it again. */
+  async onStopPressed(sender: SenderLike) {
+    if (!isFromSharedTab(sender, browser.runtime.id, this.sharedTabId)) return;
+    const reason = 'Stopped on the page by the person at this browser';
+    this.stopReplay(reason);
+    this.stopAgentRun(reason);
+    this.workingUntil = 0;
+    await pageControlItem.setValue(false);
+    await this.log('stop', {
+      ok: true,
+      message: 'You pressed Stop: page control is off',
+      ref: null,
+    });
+  }
+
+  /**
+   * Puts the frame on the shared tab while it may be controlled, and takes it
+   * off any other. Called on every change and every few seconds, since a page
+   * that loads anew has none. Never in the way: a page that cannot be reached
+   * has no frame and cannot be acted on either.
+   */
+  private showLook(): Promise<void> {
+    this.looking = this.looking
+      .then(async () => {
+        const on = this.running && (await pageControlItem.getValue());
+        const tabId = on ? this.sharedTabId : null;
+        const off: LookRequest = { on: false, working: false, settings: this.look };
+        if (this.framedTabId !== null && this.framedTabId !== tabId)
+          await this.callAgent(this.framedTabId, 'look', off).catch(() => undefined);
+        this.framedTabId = tabId;
+        if (tabId === null) return;
+        await this.readLook();
+        const working =
+          this.replaying !== null || this.agentRun !== null || Date.now() < this.workingUntil;
+        const request: LookRequest = { on: true, working, settings: this.look };
+        await this.callAgent(tabId, 'look', request, { immediately: true });
+      })
+      .catch(() => undefined);
+    return this.looking;
+  }
+
+  /** The colour, pace and captions admins chose, read again every minute. An older server has none. */
+  private async readLook() {
+    if (Date.now() - this.lookReadAt < 60_000) return;
+    this.lookReadAt = Date.now();
+    const session = await this.session();
+    if (!session) return;
+    await browserControlLook(session.serverUrl, session.accessToken).then(
+      (look) => {
+        this.look = cleanLook(look);
+      },
+      () => undefined,
+    );
+  }
+
   /** A tab or window changed: capture soon (coalesced). */
   onBrowserEvent() {
     if (this.running) this.schedule(PAGE_SHARE.debounceMs);
@@ -204,8 +278,14 @@ export class PageShareController {
    * recording, the address is recorded and the recorder is put in the new
    * document at once (the next capture may be seconds away).
    */
-  onTabUpdated(tabId: number, change: { url?: string }, tab: { url?: string; title?: string }) {
+  onTabUpdated(
+    tabId: number,
+    change: { url?: string; status?: string },
+    tab: { url?: string; title?: string },
+  ) {
     if (!this.running || tabId !== this.sharedTabId) return;
+    // A new document has no frame yet.
+    if (change.url || change.status) void this.showLook();
     void (async () => {
       if (!(await pageRecordingItem.getValue())) return;
       if (change.url) this.recordLocation(tabId, tab);
@@ -287,6 +367,7 @@ export class PageShareController {
     this.followTabId = choice.follow;
     const shared = choice.shared;
     this.sharedTabId = shared?.id ?? null;
+    if (this.framedTabId !== this.sharedTabId) void this.showLook();
 
     const sharedId = shared?.id;
     let problem = !allSites
@@ -393,7 +474,7 @@ export class PageShareController {
    */
   private async callAgent<T>(
     tabId: number,
-    method: 'extract' | 'act' | 'record' | 'replay' | 'read',
+    method: 'extract' | 'act' | 'record' | 'replay' | 'read' | 'look',
     argument: unknown,
     { immediately = false, recording }: { immediately?: boolean; recording?: boolean } = {},
   ) {
@@ -413,14 +494,30 @@ export class PageShareController {
     return (result ?? null) as T | null;
   }
 
-  private async capture(tab: Browser.tabs.Tab & { id: number }): Promise<BrowserSnapshotInput> {
-    let screenshot = '';
+  private async photograph(windowId: number): Promise<string> {
     for (const quality of PAGE_SHARE.jpegQualities) {
-      screenshot = await browser.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality });
-      if (dataUrlBytes(screenshot) <= PAGE_SHARE.maxScreenshotBytes) break;
+      const screenshot = await browser.tabs.captureVisibleTab(windowId, {
+        format: 'jpeg',
+        quality,
+      });
+      if (dataUrlBytes(screenshot) <= PAGE_SHARE.maxScreenshotBytes) return screenshot;
     }
-    if (dataUrlBytes(screenshot) > PAGE_SHARE.maxScreenshotBytes) {
-      throw new Error('the screenshot is too large even at low quality');
+    throw new Error('the screenshot is too large even at low quality');
+  }
+
+  private async capture(tab: Browser.tabs.Tab & { id: number }): Promise<BrowserSnapshotInput> {
+    // The frame stays, but still and without its Stop button, so it hides nothing and an unchanged page is sent once.
+    const framed = this.framedTabId === tab.id;
+    const hold = (on: boolean) =>
+      framed
+        ? this.callAgent(tab.id, 'look', { hold: on }).catch(() => undefined)
+        : Promise.resolve();
+    await hold(true);
+    let screenshot: string;
+    try {
+      screenshot = await this.photograph(tab.windowId);
+    } finally {
+      await hold(false);
     }
     const page = await this.callAgent<PageExtract>(tab.id, 'extract', null);
     if (!page) throw new Error('the page did not answer');
@@ -581,6 +678,10 @@ export class PageShareController {
             `More than ${String(PAGE_CONTROL.maxActionsPerMinute)} actions in a minute: wait a moment`,
           );
         if (this.sharedTabId === null) return done(false, 'No tab is shared right now');
+        if (control) {
+          this.workingUntil = Date.now() + 15_000;
+          await this.showLook();
+        }
         try {
           const result = await this.callAgent<PageActionResult>(
             this.sharedTabId,
@@ -591,6 +692,11 @@ export class PageShareController {
         } catch (err) {
           return done(false, `Could not reach the page: ${message(err)}`);
         } finally {
+          if (control) {
+            // A moment longer, so one action after another does not flicker.
+            this.workingUntil = (await pageControlItem.getValue()) ? Date.now() + 3_000 : 0;
+            setTimeout(() => void this.showLook(), 3_100);
+          }
           // The page changed: capture it for the shared view (a click may load something first).
           this.schedule(control ? 600 : 150);
         }
@@ -669,6 +775,7 @@ export class PageShareController {
     if (tabId === null || this.replaying) return;
     const run = { id: plan.id, tabId, stop: null as string | null, continued: false };
     this.replaying = run;
+    void this.showLook();
     const state: PageReplayState = {
       id: plan.id,
       title: plan.title,
@@ -759,6 +866,7 @@ export class PageShareController {
       },
     });
     this.replaying = null;
+    void this.showLook();
     await patch({
       status: outcome.status,
       message: outcome.message,
@@ -818,6 +926,7 @@ export class PageShareController {
     let tabId: number = first;
     const run = { id, tabId, stop: null as string | null, answer: null as 'yes' | 'no' | null };
     this.agentRun = run;
+    void this.showLook();
     const state: PageAgentRunState = {
       id,
       steps: 0,
@@ -888,6 +997,7 @@ export class PageShareController {
         run.tabId = found.id;
         this.followTabId = found.id;
         this.sharedTabId = found.id;
+        void this.showLook();
         this.schedule(100);
         return { url: found.url ?? null, title: found.title ?? null };
       },
@@ -916,6 +1026,7 @@ export class PageShareController {
       },
     });
     this.agentRun = null;
+    void this.showLook();
     if (outcome.status === 'stopped' && outcome.message !== STOPPED_REMOTELY) {
       // Stopped here: the server is told, so the run does not wait there for this extension.
       await session()

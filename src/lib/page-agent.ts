@@ -44,9 +44,20 @@
  * panel's "Allow page control" switch); this file is told with `control`.
  */
 
+import {
+  canAnimate,
+  createPageLook,
+  DEFAULT_LOOK,
+  LOOK,
+  LOOK_PACES,
+  play,
+  setStyles,
+  tint,
+  type LookRequest,
+} from './page-look';
 import { sameShape } from './page-replay';
 
-export const PAGE_AGENT_VERSION = 7;
+export const PAGE_AGENT_VERSION = 8;
 
 /**
  * How fast the agent acts when a person can watch (`actPaced`, `replayPaced`):
@@ -218,6 +229,8 @@ export interface RecordedEvent {
 export type RecordSink = (event: RecordedEvent) => void;
 
 export interface PageAgentOptions {
+  /** The person pressed Stop on the page. */
+  onStop?: () => void;
   /** Tests only: also record scripted events (a test cannot make a trusted one). */
   recordUntrusted?: boolean;
   /** Tests only: the clock and the dice of the paced actions. */
@@ -262,6 +275,8 @@ export interface ReplayStepResult {
 }
 
 export interface PageAgent {
+  /** Shows that the page may be controlled, or (`hold`) keeps that still for a screenshot. */
+  look: (request: (LookRequest & { hold?: undefined }) | { hold: boolean }) => Promise<void>;
   version: number;
   extract(maxElements?: number, maxChars?: number): PageExtract;
   act(request: PageActionRequest): PageActionResult;
@@ -307,13 +322,13 @@ const SECRET_NAME =
 const MARK = 'data-luckyplans-highlight';
 const NOTICE = 'data-luckyplans-notice';
 const CURSOR = 'data-luckyplans-cursor';
-const ACCENT = '#f59e0b';
-const OUTLINE: [property: string, value: string][] = [
-  ['outline', '3px solid #f59e0b'],
+const outline = (color: string): [property: string, value: string][] => [
+  ['outline', `3px solid ${color}`],
   ['outline-offset', '2px'],
-  ['box-shadow', '0 0 0 6px rgba(245, 158, 11, 0.35)'],
+  ['box-shadow', `0 0 0 6px ${tint(color, 0.35)}`],
 ];
 
+const HALTED = 'Stopped by the person at this browser';
 const fail = (message: string): PageActionResult => ({ ok: false, message, ref: null });
 
 /** Text that is a private key or a recovery phrase, whatever the field. */
@@ -336,6 +351,14 @@ export function createPageAgent(
   const pageId = [...crypto.getRandomValues(new Uint8Array(6))]
     .map((byte) => byte.toString(16).padStart(2, '0'))
     .join('');
+  let settings = DEFAULT_LOOK;
+  /** Control ended while an action was being shown: it is not done. */
+  let haltedNow = false;
+  const halted = () => haltedNow;
+  const look = createPageLook(() => {
+    haltedNow = true;
+    options.onStop?.();
+  });
   let next = 1;
   const refs = new WeakMap<Element, string>();
   const byRef = new Map<string, WeakRef<Element>>();
@@ -548,7 +571,7 @@ export function createPageAgent(
 
   /** The innermost element at a viewport point, open shadow roots included. */
   const elementAt = (x: number, y: number): Element | null => {
-    let el = document.elementFromPoint(x, y);
+    let el = look.without(() => document.elementFromPoint(x, y));
     for (let depth = 0; el?.shadowRoot && depth < 20; depth++) {
       const inner = el.shadowRoot.elementFromPoint(x, y);
       if (!inner || inner === el) break;
@@ -655,13 +678,14 @@ export function createPageAgent(
     highlighted = {
       ref: refOf(el),
       element: new WeakRef(target),
-      previous: OUTLINE.map(([property]) => [
+      previous: outline(settings.color).map(([property]) => [
         property,
         target.style.getPropertyValue(property),
         target.style.getPropertyPriority(property),
       ]),
     };
-    for (const [property, value] of OUTLINE) target.style.setProperty(property, value, 'important');
+    for (const [property, value] of outline(settings.color))
+      target.style.setProperty(property, value, 'important');
     target.setAttribute(MARK, '');
   };
 
@@ -1004,14 +1028,46 @@ export function createPageAgent(
 
   // ── Acting where a person can follow it ───────────────────────────────────
 
+  /** The arrow of the drawn cursor: its tip is where the cursor is. */
+  const pointer = () => {
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const arrow = document.createElementNS(svgNs, 'svg');
+    arrow.setAttribute('viewBox', '0 0 24 24');
+    style(arrow, [
+      ['all', 'initial'],
+      ['display', 'block'],
+      ['position', 'absolute'],
+      ['left', '-5px'],
+      ['top', '-3px'],
+      ['width', '28px'],
+      ['height', '28px'],
+      ['overflow', 'visible'],
+      ['transform-origin', '5px 3px'],
+      [
+        'filter',
+        `drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45)) drop-shadow(0 0 6px ${tint(settings.color, 0.7)})`,
+      ],
+    ]);
+    const path = document.createElementNS(svgNs, 'path');
+    path.setAttribute(
+      'd',
+      'M4.5 2.5 L4.5 18.2 L8.6 14.5 L11.3 20.6 L14.2 19.3 L11.5 13.3 L17 12.9 Z',
+    );
+    path.setAttribute('fill', settings.color);
+    path.setAttribute('stroke', '#ffffff');
+    path.setAttribute('stroke-width', '1.5');
+    path.setAttribute('stroke-linejoin', 'round');
+    style(path, []);
+    arrow.append(path);
+    return arrow;
+  };
+
   let cursor: { host: HTMLElement; label: HTMLElement; x: number; y: number } | null = null;
   let cursorTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Styles for a part of the cursor. Never in the way: a click goes through it to the page. */
-  const style = (el: HTMLElement, styles: [string, string][]) => {
-    for (const [property, value] of [...styles, ['pointer-events', 'none']] as const) {
-      el.style.setProperty(property, value, 'important');
-    }
+  const style = (el: HTMLElement | SVGElement, styles: [string, string][]) => {
+    setStyles(el, [...styles, ['pointer-events', 'none']]);
   };
 
   /** The drawn cursor: not the person's pointer, which stays theirs. */
@@ -1021,27 +1077,21 @@ export function createPageAgent(
       const host = document.createElement('div');
       host.setAttribute(CURSOR, '');
       host.setAttribute('aria-hidden', 'true');
-      style(host, [
-        ['all', 'initial'],
-        ['position', 'fixed'],
-        ['left', '0'],
-        ['top', '0'],
-        ['z-index', '2147483647'],
-        ['transition', 'opacity 300ms'],
-      ]);
-      const arrow = document.createElement('div');
-      style(arrow, [
-        ['all', 'initial'],
-        ['display', 'block'],
-        ['width', '0'],
-        ['height', '0'],
-        ['border-left', `14px solid ${ACCENT}`],
-        ['border-bottom', '14px solid transparent'],
-        ['border-top', '4px solid transparent'],
-        ['filter', 'drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6))'],
-        ['transform', 'rotate(-20deg)'],
-        ['transform-origin', '0 0'],
-      ]);
+      setStyles(
+        host,
+        [
+          ['all', 'initial'],
+          ['position', 'fixed'],
+          ['left', '0'],
+          ['top', '0'],
+          ['z-index', '2147483647'],
+          ['transition', 'opacity 300ms'],
+          ['display', 'block'],
+          ['pointer-events', 'none'],
+        ],
+        { animated: true },
+      );
+      const arrow = pointer();
       const label = document.createElement('div');
       style(label, [
         ['all', 'initial'],
@@ -1055,7 +1105,7 @@ export function createPageAgent(
         ['border-radius', '6px'],
         ['background', '#111827'],
         ['color', '#f9fafb'],
-        ['border', `1px solid ${ACCENT}`],
+        ['border', `1px solid ${settings.color}`],
         ['font', '12px/1.35 system-ui, sans-serif'],
         ['box-shadow', '0 4px 12px rgba(0, 0, 0, 0.3)'],
       ]);
@@ -1071,25 +1121,33 @@ export function createPageAgent(
       place(cursor.x, cursor.y);
     }
     cursor.host.style.setProperty('opacity', '1', 'important');
+    if (!settings.captions) caption = null;
     cursor.label.textContent = caption ? `LuckyPlans · ${caption}` : '';
     cursor.label.style.setProperty('display', caption ? 'block' : 'none', 'important');
+    fadeLater();
+    return cursor;
+  };
+
+  /** The cursor goes when nothing was done for a while; during a run it stays where it is. */
+  const fadeLater = () => {
     if (cursorTimer) clearTimeout(cursorTimer);
     cursorTimer = setTimeout(() => {
+      if (look.working) {
+        fadeLater();
+        return;
+      }
       cursor?.host.style.setProperty('opacity', '0', 'important');
       cursorTimer = setTimeout(() => cursor?.host.remove(), 400);
     }, PAGE_PACE.idleMs);
-    return cursor;
   };
+
+  const at = (x: number, y: number) => `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
 
   const place = (x: number, y: number) => {
     if (!cursor) return;
     cursor.x = x;
     cursor.y = y;
-    cursor.host.style.setProperty(
-      'transform',
-      `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`,
-      'important',
-    );
+    cursor.host.style.setProperty('transform', at(x, y), 'important');
   };
 
   /** A ring where the cursor is, when something was done there. */
@@ -1104,7 +1162,7 @@ export function createPageAgent(
       ['width', '24px'],
       ['height', '24px'],
       ['border-radius', '50%'],
-      ['border', `2px solid ${ACCENT}`],
+      ['border', `2px solid ${settings.color}`],
       ['opacity', '0.9'],
       ['transition', 'transform 450ms ease-out, opacity 450ms ease-out'],
     ]);
@@ -1121,7 +1179,7 @@ export function createPageAgent(
     }, 600);
   };
 
-  /** Moves the drawn cursor to a point along a curve, slow-fast-slow, as a hand does. */
+  /** Moves the drawn cursor to a point along a gentle arc, slow-fast-slow. */
   const glide = async (toX: number, toY: number) => {
     const from = cursor ? { x: cursor.x, y: cursor.y } : { x: toX, y: toY };
     const distance = Math.hypot(toX - from.x, toY - from.y);
@@ -1131,29 +1189,39 @@ export function createPageAgent(
         PAGE_PACE.moveMaxMs,
         Math.max(PAGE_PACE.moveMinMs, PAGE_PACE.moveBaseMs + distance * PAGE_PACE.moveMsPerPx),
       ) *
-      (0.85 + random() * 0.3);
-    // Two control points off the straight line, on the same side: an arc, never a ruler.
-    const bend = (random() < 0.5 ? -1 : 1) * distance * (0.08 + random() * 0.14);
+      (0.85 + random() * 0.3) *
+      LOOK_PACES[settings.pace];
+    // A gentle arc, sampled into frames the browser plays itself: smooth on a busy page too.
+    const bend = (random() < 0.5 ? -1 : 1) * Math.min(60, distance * 0.08);
     const nx = -(toY - from.y) / distance;
     const ny = (toX - from.x) / distance;
-    const control = (t: number) => ({
-      x: from.x + (toX - from.x) * t + nx * bend,
-      y: from.y + (toY - from.y) * t + ny * bend,
-    });
-    const a = control(0.3);
-    const b = control(0.7);
+    const host = cursor?.host;
     // A page nobody is looking at is not animated: the cursor is put where it goes.
-    const steps = document.hidden ? 1 : Math.max(1, Math.round(duration / PAGE_PACE.frameMs));
-    for (let step = 1; step <= steps; step++) {
-      const linear = step / steps;
-      const t = linear * linear * (3 - 2 * linear);
-      const u = 1 - t;
-      place(
-        u * u * u * from.x + 3 * u * u * t * a.x + 3 * u * t * t * b.x + t * t * t * toX,
-        u * u * u * from.y + 3 * u * u * t * a.y + 3 * u * t * t * b.y + t * t * t * toY,
-      );
-      await sleep(duration / steps);
+    if (host && canAnimate(host) && !document.hidden) {
+      const frames = Array.from({ length: 25 }, (_, i) => {
+        const t = i / 24;
+        const off = 4 * t * (1 - t) * bend;
+        return {
+          transform: at(
+            from.x + (toX - from.x) * t + nx * off,
+            from.y + (toY - from.y) * t + ny * off,
+          ),
+        };
+      });
+      // An animation does not override an important style.
+      host.style.setProperty('transform', at(from.x, from.y));
+      const travel = play(host, frames, {
+        duration,
+        easing: 'cubic-bezier(0.4, 0, 0.15, 1)',
+        fill: 'forwards',
+      });
+      await sleep(duration);
+      place(toX, toY);
+      travel.cancel();
+      return;
     }
+    await sleep(duration);
+    place(toX, toY);
   };
 
   /** Scrolls smoothly until the element is in view, and waits for the page to come to rest. */
@@ -1193,7 +1261,7 @@ export function createPageAgent(
       rect.x + rect.width * (0.35 + random() * 0.3),
       rect.y + rect.height * (0.35 + random() * 0.3),
     );
-    await sleep(between(PAGE_PACE.dwellMs));
+    await sleep(between(PAGE_PACE.dwellMs) * LOOK_PACES[settings.pace]);
   };
 
   /**
@@ -1232,7 +1300,7 @@ export function createPageAgent(
     for (let at = 0; at < letters.length; at += size) {
       const stroke = letters.slice(at, at + size).join('');
       if (document.activeElement !== el && !el.contains(document.activeElement)) return false;
-      if (!insert(stroke)) return false;
+      if (halted() || !insert(stroke)) return false;
       typed += stroke;
       if (isField && field.value !== typed) return false;
       await sleep(between(/[\s.,;:!?]$/.test(stroke) ? PAGE_PACE.restMs : PAGE_PACE.keyMs));
@@ -1268,14 +1336,16 @@ export function createPageAgent(
     }
     const found = resolve(request);
     if (!(found instanceof Element) || !isVisible(found)) return act(request);
+    haltedNow = false;
     await bringIntoView(found);
     // What is not going to happen is not shown: the refusal is the answer.
     if (!perform(request, true).ok) return act(request);
     await approach(found, request.caption ?? `${VERBS[action] ?? 'Acting on'} ${describe(found)}`);
     // The page may have changed while the cursor travelled: every check again, then the action.
-    if (action === 'type' && perform(request, true).ok) {
+    if (action === 'type' && !halted() && perform(request, true).ok) {
       await typeShown(found, request.value ?? '');
     }
+    if (halted()) return fail(HALTED);
     // Answered at once: a click may load another page, and this one's timers go with it.
     return act(request);
   }
@@ -1283,14 +1353,20 @@ export function createPageAgent(
   async function replayPaced(request: ReplayStepRequest): Promise<ReplayStepResult> {
     if (request.probe || request.kind === 'manual' || !request.control) return replay(request);
     const found = request.target ? locate(request.target) : null;
+    haltedNow = false;
     if (found instanceof Element && isVisible(found)) await bringIntoView(found);
     const ready = replay({ ...request, probe: true });
     const el = ready.state === 'done' && ready.ref ? byRef.get(ready.ref)?.deref() : null;
     if (!el) return replay(request);
     await approach(el, request.summary ?? `${VERBS[request.kind] ?? 'Acting on'} ${describe(el)}`);
-    if (request.kind === 'type' && replay({ ...request, probe: true }).state === 'done') {
+    if (
+      request.kind === 'type' &&
+      !halted() &&
+      replay({ ...request, probe: true }).state === 'done'
+    ) {
       await typeShown(el, request.value ?? '');
     }
+    if (halted()) return { ...ready, state: 'failed', message: HALTED };
     const result = replay(request);
     if (result.state === 'done') pulse();
     return result;
@@ -1459,7 +1535,7 @@ export function createPageAgent(
     if (acting || (!event.isTrusted && !options.recordUntrusted)) return;
     try {
       const el = sourceOf(event);
-      if (el && !el.hasAttribute(NOTICE)) handle(event, el);
+      if (el && !el.hasAttribute(NOTICE) && !el.hasAttribute(LOOK)) handle(event, el);
     } catch {
       // The page goes on as if nothing listened.
     }
@@ -1774,16 +1850,30 @@ export function createPageAgent(
     replayPaced,
     read,
     readPaced,
+    look(request) {
+      if (request.hold !== undefined) return look.hold(request.hold);
+      settings = request.settings;
+      // No longer controlled: what was on its way to happen does not.
+      if (!request.on) {
+        haltedNow = true;
+        cursor?.host.remove();
+      }
+      look.show(request);
+      return Promise.resolve();
+    },
   };
 }
 
 /** Puts the agent on the page's isolated-world global, once per document and version. */
-export function installPageAgent(sink: RecordSink | null = null): PageAgent {
+export function installPageAgent(
+  sink: RecordSink | null = null,
+  options: PageAgentOptions = {},
+): PageAgent {
   const scope = globalThis as { __luckyplansAgent?: Partial<PageAgent> };
   if (scope.__luckyplansAgent?.version !== PAGE_AGENT_VERSION) {
     // An older agent (the extension updated while the page was open) stops listening.
     scope.__luckyplansAgent?.record?.(false);
-    scope.__luckyplansAgent = createPageAgent(sink);
+    scope.__luckyplansAgent = createPageAgent(sink, options);
   }
   return scope.__luckyplansAgent as PageAgent;
 }
@@ -1793,7 +1883,7 @@ export function installPageAgent(sink: RecordSink | null = null): PageAgent {
  * source): must be self-contained. Calls the agent the unlisted script put there.
  */
 export function callPageAgent(
-  method: 'extract' | 'act' | 'record' | 'replay' | 'read',
+  method: 'extract' | 'act' | 'record' | 'replay' | 'read' | 'look',
   argument: unknown,
   recording?: boolean | null,
 ): unknown {
@@ -1803,6 +1893,7 @@ export function callPageAgent(
   // Every call says whether the person is recording, so a new document starts (or stops) at once.
   if (typeof recording === 'boolean') agent.record?.(recording);
   if (method === 'record') return recording ?? null;
+  if (method === 'look') return agent.look?.(argument);
   if (method === 'extract') return agent.extract?.(undefined);
   // Shown to the person as it happens, at a person's pace (a promise: the caller waits for it).
   if (method === 'replay') return (agent.replayPaced ?? agent.replay)?.(argument);
