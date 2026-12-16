@@ -355,6 +355,13 @@ every guard of page control are as for a replay. What is particular:
   addresses, an element only as a description (kind, label, position among
   its likes), every text cut to size. No selector, HTML or code is taken,
   and an action of a kind this version does not know ends the run.
+- **"The first one" is a place, not a selector.** A step may name an item of
+  a list by its number, with the heading above the list. The page agent finds
+  the list itself (repeated siblings), and in the item the control with the
+  label given or, without one, the item's title link. When two lists or two
+  controls could be meant it does nothing and says so. Without a label it
+  never takes a button that reads like submit, pay, delete and the like: such
+  a button must be named by its words, and then the person is asked.
 - **The person decides what commits them.** A step whose control reads like
   submit, send, apply, pay, buy, delete, publish and the like, or that the
   owner marked, waits in the side panel: it says what is about to be done

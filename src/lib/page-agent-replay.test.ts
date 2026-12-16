@@ -305,3 +305,82 @@ describe('callPageAgent', () => {
     delete (globalThis as { __luckyplansAgent?: unknown }).__luckyplansAgent;
   });
 });
+
+describe('replay: an item of a list', () => {
+  const card = (n: number, title: string) => `
+    <section class="card ${n === 1 ? 'seen' : ''}">
+      <a href="/client/${String(n)}">Client ${String(n)}</a>
+      <h3><a id="job${String(n)}" href="/jobs/${String(n)}">${title}</a></h3>
+      <p>${'A long description of the work to be done here. '.repeat(4)}</p>
+      <ul><li><a href="/s/a">React</a></li><li><a href="/s/b">Node</a></li></ul>
+      <button type="button" id="save${String(n)}">Save</button>
+      <button type="button" id="apply${String(n)}">Apply now</button>
+    </section>`;
+  const LIST = `
+    <nav><ul><li><a href="/">Home</a></li><li><a href="/me">Me</a></li></ul></nav>
+    <div class="col"><h2>Saved searches</h2><ul>
+      <li><a id="search1" href="/q/1">randomly</a></li><li><a href="/q/2">React</a></li></ul></div>
+    <div class="col"><h2>Jobs</h2><div>${card(1, 'Order management')}${card(2, 'Dashboard')}</div></div>`;
+  const item = (patch: Partial<RecordedTarget>) =>
+    replay({ target: { kind: 'link', ordinal: 0, matches: null, ...patch } });
+
+  beforeEach(() => {
+    document.body.innerHTML = LIST;
+  });
+
+  it('clicks the title of the first job, whatever it reads', () => {
+    const heard = clicks('#job1');
+    expect(item({})).toMatchObject({ state: 'done', message: 'Clicked “Order management”' });
+    expect(heard.count).toBe(1);
+  });
+
+  it('takes the list under the heading named', () => {
+    const job = clicks('#job2');
+    const search = clicks('#search1');
+    expect(item({ ordinal: 1, context: 'Jobs' }).state).toBe('done');
+    expect(item({ context: 'saved searches' }).state).toBe('done');
+    expect([job.count, search.count]).toEqual([1, 1]);
+    expect(item({ context: 'Messages' })).toMatchObject({
+      state: 'waiting',
+      message: 'No list under “Messages” on the page',
+    });
+  });
+
+  it('takes the control of that item by its words', () => {
+    const heard = [clicks('#save1'), clicks('#save2')];
+    expect(item({ kind: 'button', label: 'Save', ordinal: 1 }).state).toBe('done');
+    expect(heard.map((h) => h.count)).toEqual([0, 1]);
+  });
+
+  it('does not guess between the buttons of an item, nor past the end of the list', () => {
+    expect(item({ kind: 'button' })).toMatchObject({ state: 'waiting' });
+    expect(item({ ordinal: 7 }).message).toBe('The list has 2 items, not 8');
+  });
+
+  it('never presses a button that commits the person without its words being named', () => {
+    document.querySelectorAll('[id^=save]').forEach((b) => {
+      b.remove();
+    });
+    const heard = clicks('#apply1');
+    const result = item({ kind: 'button' });
+    expect(result.state).toBe('waiting');
+    expect(result.message).toContain('so the person is asked first');
+    expect(heard.count).toBe(0);
+  });
+
+  it('refuses when two lists could be meant', () => {
+    document.body.innerHTML = `
+      <div><h2>New</h2><ul><li><a href="/1">One one</a></li><li><a href="/2">Two two</a></li></ul></div>
+      <div><h2>Old</h2><ul><li><a href="/3">Three 3</a></li><li><a href="/4">Four four</a></li></ul></div>`;
+    expect(item({}).message).toContain('more than one such list');
+    expect(item({ context: 'Old' }).message).toBe('Clicked “Three 3”');
+  });
+
+  it('finds an element by a title longer than a label is kept', () => {
+    const title = 'Independent architect '.repeat(8).trim();
+    document.body.innerHTML = `<a id="long" href="/j">${title}</a>`;
+    const heard = clicks('#long');
+    expect(replay({ target: target({ kind: 'link', label: title }) }).state).toBe('done');
+    expect(heard.count).toBe(1);
+  });
+});

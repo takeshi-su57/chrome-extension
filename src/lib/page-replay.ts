@@ -250,5 +250,10 @@ export function targetWords(target: ReplayTarget | null): string {
   if (!target) return 'the page';
   const reads = target.label ?? target.text ?? target.placeholder ?? target.name;
   const kind = target.kind === 'other' ? 'element' : target.kind;
+  // An item of a list (page-agent.ts, `ordinal`).
+  if (target.kind !== 'other' && typeof target.ordinal === 'number' && target.matches == null) {
+    const under = target.context ? ` under “${target.context}”` : '';
+    return `${reads ? `${kind} “${reads}”` : kind} in item ${String(target.ordinal + 1)} of the list${under}`;
+  }
   return reads ? `${kind} “${reads}”` : kind;
 }

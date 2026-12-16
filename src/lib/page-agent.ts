@@ -57,7 +57,7 @@ import {
 } from './page-look';
 import { sameShape } from './page-replay';
 
-export const PAGE_AGENT_VERSION = 8;
+export const PAGE_AGENT_VERSION = 9;
 
 /**
  * How fast the agent acts when a person can watch (`actPaced`, `replayPaced`):
@@ -201,7 +201,11 @@ export interface RecordedTarget {
   formLabel: string | null;
   /** The nearest heading above it. */
   context: string | null;
-  /** Which one it is, from 0, among the page's elements of that kind and label. */
+  /**
+   * Which one it is, from 0, among the page's elements of that kind and label.
+   * Without `matches` (never so in a recording) it is the item of a list the
+   * element is in: "the first job" (be docs/browser-agents.md).
+   */
   ordinal: number | null;
   matches: number | null;
   x: number;
@@ -339,6 +343,11 @@ export function looksLikeSecret(value: string): boolean {
   return [12, 15, 18, 21, 24].includes(words.length) && words.every((w) => /^[a-z]{3,8}$/.test(w));
 }
 
+/** Elements that are an item of a list by what they are; others only when they look alike. */
+const ITEMS = 'li,tr,article,[role="listitem"],[role="article"],[role="row"],[role="option"]';
+/** Words on a control that say pressing it commits the person (page-agent-run.ts has the same). */
+const COMMITS =
+  /\b(submit|send|apply|pay|buy|purchase|order|checkout|confirm|delete|remove|publish|post|sign|transfer|withdraw|accept|hire|place bid|bid)\b/i;
 const HEADINGS = 'h1,h2,h3,h4,h5,h6,[role="heading"],legend';
 const EDITABLE = '[contenteditable=""],[contenteditable="true"],[role="textbox"]';
 
@@ -1662,6 +1671,123 @@ export function createPageAgent(
     other: 'element',
   };
 
+  /** Siblings that repeat (cards, rows) and hold an element of the kind wanted. */
+  interface ItemList {
+    parent: Element;
+    items: Element[];
+    /** How much text the items hold. */
+    size: number;
+  }
+
+  /** Every list on the page whose items hold one of these elements. */
+  const listsHolding = (elements: Element[]): ItemList[] => {
+    const groups = new Map<Element, Map<string, Set<Element>>>();
+    const seen = new Set<Element>();
+    for (const start of elements) {
+      for (let el: Element = start; el.parentElement && !seen.has(el); el = el.parentElement) {
+        seen.add(el);
+        const alike = el.matches(ITEMS) ? '' : el.classList[0];
+        if (alike === undefined || !isVisible(el)) continue;
+        const key = `${el.tagName}.${alike}`;
+        const kinds = groups.get(el.parentElement) ?? new Map<string, Set<Element>>();
+        groups.set(el.parentElement, kinds);
+        kinds.set(key, (kinds.get(key) ?? new Set()).add(el));
+      }
+    }
+    const lists: ItemList[] = [];
+    for (const [parent, kinds] of groups) {
+      for (const found of kinds.values()) {
+        if (found.size < 2) continue;
+        // In the order of the page, whatever order they were found in.
+        const items = [...parent.children].filter((child) => found.has(child));
+        const size = items.reduce((sum, item) => sum + (item.textContent || '').length, 0);
+        lists.push({ parent, items, size });
+      }
+    }
+    return lists.sort((a, b) => b.size - a.size);
+  };
+
+  /** The list a step means: under the heading it names, else the one that holds most of the text. */
+  const theList = (lists: ItemList[], heading: string | null): ItemList | string => {
+    const under = (list: ItemList) =>
+      !heading ||
+      (list.items[0] && contextOf(list.items[0])?.toLowerCase() === heading.toLowerCase());
+    const left = lists.filter(under);
+    let list = left[0];
+    if (!list) return heading ? `No list under “${heading}” on the page` : 'No list on the page';
+    // Columns that look alike are the page's layout when one of them holds a list with most of the text.
+    for (;;) {
+      const outer: ItemList = list;
+      const inner = left.find(
+        (l) =>
+          l !== outer &&
+          l.size >= outer.size * 0.6 &&
+          outer.items.some((item) => item.contains(l.parent)),
+      );
+      if (!inner) break;
+      list = inner;
+    }
+    const chosen = list;
+    const rival = left.some(
+      (l) =>
+        l !== chosen &&
+        l.size >= chosen.size * 0.5 &&
+        !l.items.some((item) => item.contains(chosen.parent)) &&
+        !chosen.items.some((item) => item.contains(l.parent)),
+    );
+    return rival
+      ? 'The page has more than one such list: name the heading above the one that is meant'
+      : chosen;
+  };
+
+  /**
+   * The element of one item of a list ("the first job"): the control with
+   * the label named, or without one the item's title link. Never a guess
+   * between several, and never a control that commits the person unless the
+   * step names it by its words (then the person was asked).
+   */
+  const locateInList = (target: Partial<RecordedTarget>, kind: string): Element | string => {
+    const all: { el: Element; kind: string }[] = [];
+    listed(document, all, 5_000);
+    const ofKind = all.filter((f) => f.kind === kind && isVisible(f.el)).map((f) => f.el);
+    const list = theList(listsHolding(ofKind), clean(target.context));
+    if (typeof list === 'string') return list;
+    const position = target.ordinal ?? 0;
+    const item = list.items[position];
+    if (!item)
+      return `The list has ${String(list.items.length)} items, not ${String(position + 1)}`;
+    const which = `item ${String(position + 1)} of the list`;
+    const word = KIND_WORDS[kind] ?? kind;
+    const inside = ofKind.filter((el) => item.contains(el));
+    const label = clean(target.label)?.toLowerCase();
+    if (label) {
+      const named = inside.filter((el) => labelOf(el, kind)?.toLowerCase() === label);
+      if (named.length === 1 && named[0]) return named[0];
+      return named.length
+        ? `${which} has ${String(named.length)} of a ${word} “${label}”`
+        : `No ${word} “${label}” in ${which}`;
+    }
+    if (kind === 'link') {
+      const reading = inside.filter((el) => textOf(el));
+      const title = reading.find((el) => el.closest(HEADINGS) ?? el.querySelector(HEADINGS));
+      // A heading around the whole list is not the item's own.
+      if (title && (title.querySelector(HEADINGS) || item.contains(title.closest(HEADINGS)))) {
+        return title;
+      }
+      if (reading.length === 1 && reading[0]) return reading[0];
+      return `Nothing tells which link of ${which} is its title: name the link by its words`;
+    }
+    const only = inside[0];
+    if (!only || inside.length > 1) {
+      return `${which} has ${String(inside.length)} of a ${word}: name the one that is meant by its words`;
+    }
+    const submits = (only as HTMLButtonElement).type === 'submit' && Boolean(only.closest('form'));
+    if (submits || COMMITS.test(labelOf(only, kind) ?? '')) {
+      return `${describe(only)} in ${which} sends or changes something: name it by its words, so the person is asked first`;
+    }
+    return only;
+  };
+
   /**
    * The element a recorded description means on this page, or why there is
    * none: it has the same kind and reads the same, and among several such it
@@ -1670,6 +1796,9 @@ export function createPageAgent(
    */
   const locate = (target: Partial<RecordedTarget>): Element | string => {
     const kind = target.kind ?? 'other';
+    if (kind !== 'other' && typeof target.ordinal === 'number' && target.matches == null) {
+      return locateInList(target, kind);
+    }
     if (kind === 'other') {
       const query = clean(target.text ?? target.label, PAGE_LIMITS.maxTargetTextChars);
       if (!query) return 'The recording does not say what this element reads';
@@ -1683,12 +1812,14 @@ export function createPageAgent(
     listed(document, all, 5_000);
     const ofKind = all.filter((f) => f.kind === kind).map((f) => f.el);
     const nameOf = (el: Element) => clean(el.getAttribute('name')) ?? clean(el.id);
-    const reads = target.label ?? target.placeholder ?? target.name ?? null;
+    // Cut as labels are: what a run read of a long title is longer than the label it is compared with.
+    const wanted = clean(target.label);
+    const reads = wanted ?? target.placeholder ?? target.name ?? null;
     if (!reads) return 'The recording does not say what names this element';
     const named = `${KIND_WORDS[kind] ?? kind} “${reads}”`;
     let same: Element[];
-    if (target.label) {
-      same = ofKind.filter((el) => labelOf(el, kind) === target.label);
+    if (wanted) {
+      same = ofKind.filter((el) => labelOf(el, kind) === wanted);
       // A label that changes between visits (a count in it): the element's own name still tells.
       if (!same.length && target.name) same = ofKind.filter((el) => nameOf(el) === target.name);
     } else if (target.placeholder) {
