@@ -54,6 +54,19 @@ const APPLY = `<!doctype html><title>Apply</title>
 <button type="button" onclick="document.title = 'Previewed'">Preview</button>
 <button type="button" onclick="document.title = 'Submitted'">Submit proposal</button>`;
 
+/** A list whose titles no step could know beforehand. */
+const LIST = `<!doctype html><title>List</title>
+<nav><ul><li><a href="/list">Home</a></li><li><a href="/list">Profile</a></li></ul></nav>
+<h2>Jobs</h2>
+${[1, 2]
+  .map(
+    (n) => `<article><a href="/list">Client ${String(n)}</a>
+<h3><a href="/job?n=${String(n)}">Order management no. ${String(n)}</a></h3>
+<p>${'What is to be done, at some length. '.repeat(5)}</p>
+<button type="button">Save</button></article>`,
+  )
+  .join('')}`;
+
 const waitFor = async (what, check, timeoutMs = 30_000) => {
   const until = Date.now() + timeoutMs;
   for (;;) {
@@ -201,7 +214,7 @@ before(async () => {
   });
   site = createServer((req, res) => {
     res.setHeader('content-type', 'text/html');
-    res.end(req.url === '/apply' ? APPLY : JOB);
+    res.end(req.url === '/apply' ? APPLY : req.url === '/list' ? LIST : JOB);
   });
   await Promise.all([api, site].map((s) => new Promise((done) => s.listen(0, '127.0.0.1', done))));
   origin = `http://127.0.0.1:${String(site.address().port)}`;
@@ -265,6 +278,30 @@ test('an action this extension does not know ends the run, and nothing is done',
   assert.match(state.message, /does not know/);
   assert.equal(await page.title(), 'Apply');
   assert.deepEqual(reportsOf('unknown'), []);
+});
+
+test('it opens the first job of a list, whatever the job is called', async () => {
+  const answer = await start('first', [
+    action('open', 'Open the list', { value: `${origin}/list` }),
+    action('click', 'Open the first job', {
+      target: target('link', null, { context: 'Jobs', ordinal: 0, matches: null }),
+    }),
+    action('read', 'Read it', {
+      fields: [
+        {
+          name: 'title',
+          label: 'Title',
+          target: target('other', null, { text: 'Build a dashboard' }),
+        },
+      ],
+    }),
+  ]);
+  assert.equal(answer.ok, true, answer.message);
+  const state = await ended('first');
+  assert.equal(state.status, 'done', state.message ?? '');
+  assert.equal(new URL(page.url()).search, '?n=1');
+  assert.match(reportsOf('first')[1][2], /Order management no. 1/);
+  await page.goto(`${origin}/apply`);
 });
 
 test('it works through the run one action at a time, reads what it is asked, and waits for the person', async () => {
