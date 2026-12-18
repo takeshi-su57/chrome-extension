@@ -23,8 +23,14 @@ export const PAGE_AGENT_RUN = {
   confirmMs: 5 * 60_000,
   /** While waiting for the person, the server hears this often that the run is alive. */
   heartbeatMs: 60_000,
-  /** Between two actions: the page reacts to one before the next. */
+  /**
+   * Between two actions: the page reacts to one before the next. The server
+   * sends the pause the agent is set to (3 to 10 seconds unless changed);
+   * this is for a server that sends none.
+   */
   stepGapMs: [700, 1_600] as readonly [number, number],
+  /** The longest pause between two actions the server may ask for. */
+  maxPauseSeconds: 600,
   /** After this many requests in a row the server did not answer, the run stops acting. */
   maxLostCalls: 5,
   maxFields: 40,
@@ -69,6 +75,8 @@ export interface RunAction {
   confirm: boolean;
   fields: RunField[];
   seconds: number | null;
+  /** Before this action (not the first): a random time between the two, in ms. Null: stepGapMs. */
+  pauseMs: readonly [number, number] | null;
   message: string | null;
 }
 
@@ -180,6 +188,12 @@ export function cleanAction(raw: unknown): RunAction | string {
     typeof from.seconds === 'number' && Number.isFinite(from.seconds) && from.seconds > 0
       ? Math.min(Math.ceil(from.seconds), 24 * 3_600)
       : null;
+  const pauseSeconds = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0
+      ? Math.min(value, PAGE_AGENT_RUN.maxPauseSeconds)
+      : null;
+  const pauseLow = pauseSeconds(from.pauseMinSeconds);
+  const pauseHigh = pauseSeconds(from.pauseMaxSeconds);
   return {
     status,
     seq,
@@ -193,6 +207,10 @@ export function cleanAction(raw: unknown): RunAction | string {
     confirm: acts && (from.confirm === true || looksConsequential(target)),
     fields,
     seconds: kind === 'rest' ? (seconds ?? 5) : null,
+    pauseMs:
+      pauseLow === null
+        ? null
+        : [pauseLow * 1_000, Math.max(pauseLow, pauseHigh ?? pauseLow) * 1_000],
     message: kind === 'ask' ? (cut(from.message, PAGE_AGENT_RUN.maxMessageChars) ?? null) : null,
   };
 }

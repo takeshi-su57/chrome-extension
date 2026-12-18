@@ -385,8 +385,10 @@ every guard of page control are as for a replay. What is particular:
   carry out, only the next action; a model cannot hand it anything but one
   of the action kinds above.
 - **Pace.** Every action is shown and paced as in "Seen while it acts", with
-  a pause of about a second between two actions, inside the limit of 20
-  actions a minute. A `rest` is kept by the server; the extension only asks
+  a pause between two actions that the server sends with each action (3 to
+  10 seconds unless an admin set another, at most 10 minutes; about a second
+  from a server that sends none), inside the limit of 20 actions a minute.
+  The extension checks again whether it was stopped after the pause. A `rest` is kept by the server; the extension only asks
   again every 20 seconds.
 - **Stopping.** **Stop agent** in the side panel, turning off "Allow page
   control" or sharing, another tab becoming the shared one, or the server

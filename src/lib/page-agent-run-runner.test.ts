@@ -132,6 +132,21 @@ describe('runAgentRun', () => {
     expect(w.progress.at(-1)).toMatchObject({ doing: 'acting', steps: 3, title: 'Step 3' });
   });
 
+  it('pauses before each step after the first as long as the server says, and stops when told meanwhile', async () => {
+    const paced = (seq: number) => act(seq, { pauseMinSeconds: 3, pauseMaxSeconds: 10 });
+    const w = world([paced(1), paced(2), paced(3), over()]);
+    expect(await w.run).toMatchObject({ status: 'done', steps: 3 });
+    // random() is 0 here: the shortest pause, twice.
+    expect(w.sleeps.filter((ms) => ms === 3_000)).toHaveLength(2);
+    expect(w.sleeps).not.toContain(PAGE_AGENT_RUN.stepGapMs[0]);
+
+    const stopped = world([paced(1), paced(2), over()], {
+      halted: (now) => (now >= 3_000 ? 'Stopped in the extension' : null),
+    });
+    expect(await stopped.run).toMatchObject({ status: 'stopped', steps: 2 });
+    expect(stopped.reports.map((r) => r.seq)).toEqual([1]);
+  });
+
   it('switches to a tab already open, and fails the step when none matches', async () => {
     const tab = (seq: number) => act(seq, { kind: 'tab', value: 'upwork.com', target: null });
     const w = world([tab(1), tab(2), over()], {

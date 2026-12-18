@@ -525,6 +525,8 @@ const NEXT_BROWSER_AGENT_RUN_ACTION = /* GraphQL */ `
       value
       confirm
       seconds
+      pauseMinSeconds
+      pauseMaxSeconds
       message
       target {
         ${TARGET_FIELDS}

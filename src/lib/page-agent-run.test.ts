@@ -52,8 +52,20 @@ describe('cleanAction', () => {
       confirm: false,
       fields: [],
       seconds: null,
+      pauseMs: null,
       message: null,
     });
+  });
+
+  it('takes the pause before a step in seconds, within bounds, the longest never under the shortest', () => {
+    expect(ok({ pauseMinSeconds: 3, pauseMaxSeconds: 10 }).pauseMs).toEqual([3_000, 10_000]);
+    expect(ok({ pauseMinSeconds: 5, pauseMaxSeconds: 2 }).pauseMs).toEqual([5_000, 5_000]);
+    expect(ok({ pauseMinSeconds: 0, pauseMaxSeconds: 0 }).pauseMs).toEqual([0, 0]);
+    expect(ok({ pauseMinSeconds: 9_999, pauseMaxSeconds: 9_999 }).pauseMs).toEqual([
+      600_000, 600_000,
+    ]);
+    expect(ok({ pauseMinSeconds: -1, pauseMaxSeconds: 'x' }).pauseMs).toBeNull();
+    expect(ok({}).pauseMs).toBeNull();
   });
 
   it('refuses what it does not know, an address that is none, and an action on nothing', () => {
