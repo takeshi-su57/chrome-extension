@@ -46,7 +46,7 @@
     "prettier-plugin-tailwindcss": "^0.8.1",
     "puppeteer": "^26.1.0",
     "tailwindcss": "^4.3.5",
-    "typescript": "~6.0.3",
+    "typescript": "~7.0.2",
     "typescript-eslint": "^8.75.0",
     "vitest": "^5.1.2",
     "wxt": "^0.21.5"
