@@ -86,6 +86,9 @@ export const PAGE_PACE = {
   frameMs: 16,
 } as const;
 
+/** A captured label this long, cut, still names the element when the page's text starts with it. */
+const SAME_PREFIX_CHARS = 40;
+
 export const PAGE_LIMITS = {
   maxElements: 400,
   maxChars: 120,
@@ -393,8 +396,19 @@ export function createPageAgent(
   const between = ([low, high]: readonly [number, number]) => low + random() * (high - low);
 
   const clean = (value: string | null | undefined, max: number = PAGE_LIMITS.maxChars) => {
-    const text = (value ?? '').replace(/\s+/g, ' ').trim();
-    return text ? text.slice(0, max) : null;
+    // Cut, then trimmed again: a cut that ends on a space must not keep it.
+    const text = (value ?? '').replace(/\s+/g, ' ').trim().slice(0, max).trim();
+    return text || null;
+  };
+  /**
+   * Whether the element still reads what the capture said. Long text was cut
+   * when it was captured (at whatever length that capture used), so a long
+   * label matches when one is the start of the other.
+   */
+  const sameText = (now: string, then: string): boolean => {
+    if (now === then) return true;
+    const [short, long] = now.length < then.length ? [now, then] : [then, now];
+    return short.length >= SAME_PREFIX_CHARS && long.startsWith(short);
   };
   const textOf = (el: Element | null | undefined, max?: number): string | null =>
     el ? clean((el as HTMLElement).innerText || el.textContent, max) : null;
@@ -737,7 +751,7 @@ export function createPageAgent(
     if (isDisabled(el)) return `${describe(el)} is disabled on the page`;
     if (request.expect) {
       const now = labelOf(el, kindOf(el) ?? 'other') ?? clean(el.getAttribute('placeholder')) ?? '';
-      if (now !== clean(request.expect)) {
+      if (!sameText(now, clean(request.expect) ?? '')) {
         return `That element now reads “${now}”, not “${clean(request.expect) ?? ''}”: look at the new capture`;
       }
     }

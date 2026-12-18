@@ -254,6 +254,27 @@ describe('clicking', () => {
     expect(clicked).not.toHaveBeenCalled();
   });
 
+  it('clicks a long label that the capture cut, even where the cut fell on a space', () => {
+    const clicked = vi.fn();
+    const card = el('#go');
+    card.addEventListener('click', clicked);
+    // 120 characters end on the space after "to 3", as on a job card.
+    const text = `${'Featured Posted 20 minutes ago • Proposals: 50+ AI Engineer for Custom Chatbot Hourly: $50-$60 Expert Est. Time:'.padEnd(112, 'x')} 1 to 3 months`;
+    expect(text[120 - 1]).toBe(' ');
+    card.textContent = text;
+    const ref = listed('go').ref;
+    const captured = must(agent.extract().elements.find((e) => e.ref === ref));
+    expect(captured.label?.length).toBe(119);
+    expect(captured.label?.endsWith(' ')).toBe(false);
+    expect(act({ action: 'click', ref, expect: captured.label }).ok).toBe(true);
+    // Captured at another length: the start still names it.
+    expect(act({ action: 'click', ref, expect: text.slice(0, 80) }).ok).toBe(true);
+    // A short label must match whole.
+    card.textContent = 'Delete all';
+    expect(act({ action: 'click', ref, expect: 'Delete' }).ok).toBe(false);
+    expect(clicked).toHaveBeenCalledTimes(2);
+  });
+
   it('refuses an action it does not know', () => {
     expect(act({ action: 'eval', ref: listed('go').ref }).message).toMatch(/Unknown action/);
     expect(act({ action: 'submit', ref: listed('go').ref }).ok).toBe(false);
