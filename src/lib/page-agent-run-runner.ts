@@ -116,14 +116,12 @@ export async function runAgentRun(deps: RunDeps): Promise<RunOutcome> {
       await deps.sleep(Math.min(ms, PAGE_AGENT_RUN.restPollMs));
       continue;
     }
-    if (action.seq !== last) {
+    const fresh = action.seq !== last;
+    if (fresh) {
       last = action.seq;
       steps += 1;
-      if (steps > 1) {
-        const [low, high] = PAGE_AGENT_RUN.stepGapMs;
-        await deps.sleep(low + deps.random() * (high - low));
-      }
     }
+    // Shown before the pause: the side panel names the step that comes next.
     await deps.progress({
       doing: 'acting',
       steps,
@@ -134,6 +132,12 @@ export async function runAgentRun(deps: RunDeps): Promise<RunOutcome> {
       canDecline: false,
       restUntil: null,
     });
+    if (fresh && steps > 1) {
+      const [low, high] = action.pauseMs ?? PAGE_AGENT_RUN.stepGapMs;
+      await deps.sleep(low + deps.random() * (high - low));
+      const halted = await deps.halted();
+      if (halted) return { status: 'stopped', message: halted, steps };
+    }
     const outcome = await perform(action, deps);
     if ('halted' in outcome) {
       return { status: 'stopped', message: outcome.halted, steps };
