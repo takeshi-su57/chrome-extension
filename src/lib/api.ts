@@ -528,6 +528,9 @@ const NEXT_BROWSER_AGENT_RUN_ACTION = /* GraphQL */ `
       pauseMinSeconds
       pauseMaxSeconds
       message
+      expectUrl
+      expectChecked
+      optional
       target {
         ${TARGET_FIELDS}
       }

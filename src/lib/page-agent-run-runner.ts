@@ -190,9 +190,10 @@ async function perform(action: RunAction, deps: RunDeps): Promise<Performed> {
     summary: action.purpose ? `${action.title}: ${action.purpose}` : action.title,
     target: action.target,
     value: action.value,
-    expectUrl: null,
-    expectChecked: null,
-    optional: false,
+    // A step learned from recordings is checked as its replay step was.
+    expectUrl: action.expectUrl,
+    expectChecked: action.expectChecked,
+    optional: action.optional,
   };
   const stepDeps = {
     ...deps,

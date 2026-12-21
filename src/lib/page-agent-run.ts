@@ -78,6 +78,12 @@ export interface RunAction {
   /** Before this action (not the first): a random time between the two, in ms. Null: stepGapMs. */
   pauseMs: readonly [number, number] | null;
   message: string | null;
+  /** A step learned from recordings: the address the page should reach after it, checked as a replay checks it. */
+  expectUrl: string | null;
+  /** A step learned from recordings: whether the checkbox it clicks should end up ticked. */
+  expectChecked: boolean | null;
+  /** A step learned from recordings that not every recording had: skipped quickly when its element is not there. */
+  optional: boolean;
 }
 
 /** The run in progress (or the last one), as the side panel shows it. */
@@ -212,5 +218,25 @@ export function cleanAction(raw: unknown): RunAction | string {
         ? null
         : [pauseLow * 1_000, Math.max(pauseLow, pauseHigh ?? pauseLow) * 1_000],
     message: kind === 'ask' ? (cut(from.message, PAGE_AGENT_RUN.maxMessageChars) ?? null) : null,
+    ...recordedChecks(
+      from,
+      acts || kind === 'open',
+      acts && (from.confirm === true || looksConsequential(target)),
+    ),
+  };
+}
+
+/** What a step learned from recordings checks after it acts; nothing for any other action. */
+function recordedChecks(
+  from: Record<string, unknown>,
+  page: boolean,
+  confirm: boolean,
+): Pick<RunAction, 'expectUrl' | 'expectChecked' | 'optional'> {
+  const expectUrl = page ? cut(from.expectUrl, PAGE_REPLAY.maxValueChars) : null;
+  return {
+    expectUrl: expectUrl && isWebAddress(expectUrl) ? expectUrl : null,
+    expectChecked: page && typeof from.expectChecked === 'boolean' ? from.expectChecked : null,
+    // An optional step never waits for the person: it is skipped instead.
+    optional: page && from.optional === true && !confirm,
   };
 }

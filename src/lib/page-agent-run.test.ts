@@ -54,7 +54,40 @@ describe('cleanAction', () => {
       seconds: null,
       pauseMs: null,
       message: null,
+      expectUrl: null,
+      expectChecked: null,
+      optional: false,
     });
+  });
+
+  it('keeps what a step learned from recordings checks, only on page steps', () => {
+    const checked = ok({
+      target: target('Urgent', { kind: 'input', type: 'checkbox' }),
+      expectChecked: true,
+      optional: true,
+    });
+    expect(checked).toMatchObject({ expectChecked: true, optional: true, expectUrl: null });
+    expect(
+      ok({
+        kind: 'open',
+        target: null,
+        value: 'https://a.example/new',
+        expectUrl: 'https://a.example/x',
+      }),
+    ).toMatchObject({ expectUrl: 'https://a.example/x' });
+    // Not an address: no check rather than a wrong one.
+    expect(ok({ expectUrl: 'javascript:alert(1)' }).expectUrl).toBeNull();
+    // A step that waits for the person is never skipped as optional.
+    expect(ok({ target: target('Submit'), optional: true }).optional).toBe(false);
+    expect(
+      ok({
+        kind: 'ask',
+        target: null,
+        message: 'Your password',
+        optional: true,
+        expectChecked: true,
+      }),
+    ).toMatchObject({ optional: false, expectChecked: null });
   });
 
   it('takes the pause before a step in seconds, within bounds, the longest never under the shortest', () => {
