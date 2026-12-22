@@ -147,6 +147,35 @@ describe('runAgentRun', () => {
     expect(stopped.reports.map((r) => r.seq)).toEqual([1]);
   });
 
+  it('highlights text on the page, and fails the step when it is not there', async () => {
+    const w = world(
+      [
+        act(1, { kind: 'highlight', value: 'Fixing Errors … our team', target: null }),
+        act(2, { kind: 'highlight', value: 'Not on the page', target: null }),
+        over('failed'),
+      ],
+      {
+        page: (request) =>
+          request.value === 'Not on the page'
+            ? {
+                state: 'waiting',
+                message: 'Nothing on the page reads “Not on the page”',
+                ref: null,
+              }
+            : { state: 'done', message: 'Highlighted 120 characters', ref: 'e4' },
+      },
+    );
+    await w.run;
+    expect(w.requests.slice(0, 2).map((r) => [r.kind, r.probe ?? false, r.value])).toEqual([
+      ['highlight', true, 'Fixing Errors … our team'],
+      ['highlight', false, 'Fixing Errors … our team'],
+    ]);
+    expect(w.reports.map((r) => [r.seq, r.state, r.message])).toEqual([
+      [1, 'done', 'Highlighted 120 characters'],
+      [2, 'failed', 'Nothing on the page reads “Not on the page”'],
+    ]);
+  });
+
   it('switches to a tab already open, and fails the step when none matches', async () => {
     const tab = (seq: number) => act(seq, { kind: 'tab', value: 'upwork.com', target: null });
     const w = world([tab(1), tab(2), over()], {

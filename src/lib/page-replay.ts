@@ -37,7 +37,15 @@ export const PAGE_REPLAY = {
 /** The command type that starts a replay; its `value` is the replay's id. */
 export const REPLAY_COMMAND = 'replay';
 
-export const REPLAY_STEP_KINDS = ['open', 'click', 'type', 'select', 'press', 'manual'] as const;
+export const REPLAY_STEP_KINDS = [
+  'open',
+  'click',
+  'type',
+  'select',
+  'press',
+  'highlight',
+  'manual',
+] as const;
 export type ReplayStepKind = (typeof REPLAY_STEP_KINDS)[number];
 
 /** How a step's element is described: a recorded target without this-visit-only parts. */
@@ -62,7 +70,7 @@ export interface ReplayStep {
   /** The step in words. */
   summary: string;
   target: ReplayTarget | null;
-  /** open: the address. type: the text. select: the option. press: the key. */
+  /** open: the address. type: the text. select: the option. press: the key. highlight: the text to select. */
   value: string | null;
   /** Check: the address the page went to after this step in the recording. */
   expectUrl: string | null;
@@ -241,7 +249,14 @@ export function cleanPlan(raw: unknown): ReplayPlan | string {
  */
 export function cleanRepairStep(original: ReplayStep, raw: unknown): ReplayStep | null {
   const target = cleanTarget((raw as { target?: unknown } | null)?.target);
-  if (!target || original.kind === 'open' || original.kind === 'manual') return null;
+  if (
+    !target ||
+    original.kind === 'open' ||
+    original.kind === 'manual' ||
+    original.kind === 'highlight'
+  ) {
+    return null;
+  }
   return { ...original, target, optional: false };
 }
 

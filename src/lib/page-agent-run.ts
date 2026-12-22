@@ -46,6 +46,7 @@ export const RUN_ACTION_KINDS = [
   'open',
   'tab',
   ...PAGE_ACTION_KINDS,
+  'highlight',
   'read',
   'ask',
   'rest',
@@ -174,7 +175,8 @@ export function cleanAction(raw: unknown): RunAction | string {
     return 'That step opens something that is not a web address';
   if (kind === 'tab' && !value) return 'That step does not say which tab to switch to';
   if (acts && !target) return 'That step does not say which element it is about';
-  if ((acts || kind === 'open' || kind === 'tab' || kind === 'read' || kind === 'ask') && seq < 1) {
+  if (kind === 'highlight' && !value) return 'That step does not say which text to highlight';
+  if ((acts || ['open', 'tab', 'highlight', 'read', 'ask'].includes(kind)) && seq < 1) {
     return 'The server did not say which step this is';
   }
   const fields: RunField[] = [];
@@ -207,8 +209,13 @@ export function cleanAction(raw: unknown): RunAction | string {
     title: cut(from.title, PAGE_AGENT_RUN.maxTextChars) ?? kind,
     purpose: cut(from.purpose, PAGE_AGENT_RUN.maxMessageChars),
     value:
-      kind === 'type' ? (value ?? '') : acts || kind === 'open' || kind === 'tab' ? value : null,
-    target: acts ? target : null,
+      kind === 'type'
+        ? (value ?? '')
+        : acts || kind === 'open' || kind === 'tab' || kind === 'highlight'
+          ? value
+          : null,
+    // A highlight may name where to start looking for its text.
+    target: acts || kind === 'highlight' ? target : null,
     // Never less careful than the server: a control that commits the person always waits for them.
     confirm: acts && (from.confirm === true || looksConsequential(target)),
     fields,

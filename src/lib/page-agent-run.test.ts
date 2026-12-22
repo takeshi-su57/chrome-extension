@@ -114,6 +114,24 @@ describe('cleanAction', () => {
     expect(cleanAction(null)).toContain('does not know');
   });
 
+  it('highlights text, in the whole page or from an element on, never waiting for the person', () => {
+    const anywhere = ok({ kind: 'highlight', value: 'Fixing Errors … our team', target: null });
+    expect(anywhere).toMatchObject({
+      kind: 'highlight',
+      value: 'Fixing Errors … our team',
+      target: null,
+      confirm: false,
+    });
+    const from = ok({
+      kind: 'highlight',
+      value: 'Budget',
+      target: target('Submit', { kind: 'other', text: 'Job details' }),
+    });
+    expect(from.target).toMatchObject({ kind: 'other', text: 'Job details' });
+    expect(from.confirm).toBe(false);
+    expect(cleanAction(action({ kind: 'highlight', value: null }))).toContain('which text');
+  });
+
   it('always asks the person before a control that commits them, whatever the server said', () => {
     expect(ok({ target: target('Submit proposal'), confirm: false }).confirm).toBe(true);
     expect(ok({ target: target('Go', { type: 'submit' }) }).confirm).toBe(true);
