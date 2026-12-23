@@ -188,6 +188,13 @@ their page moves without them seeing what and why.
   the person's own pointer is never moved or captured, the cursor and its
   parts never take a click (`pointer-events: none`), and it fades after six
   seconds without an action, or stays in place during a run.
+- **Always where it acts.** This is how every action, replay step and run
+  step is done; nothing turns it on. The page scrolls until the element is
+  in sight, inside every panel around it that scrolls by itself (a drawer, a
+  list, a dialog) as well as the window, before the cursor goes there.
+  Pointing at an element (the outline the workflow analyst or the web app
+  asks for) also scrolls there and brings the cursor, without page control,
+  since it does nothing to the page.
 - **A person's pace.** The page scrolls smoothly to the element, the cursor
   takes about as long as a hand would for the distance, rests, and text is
   typed key by key (`PAGE_PACE` in `page-agent.ts`; a long text in at most

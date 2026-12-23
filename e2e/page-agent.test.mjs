@@ -380,3 +380,54 @@ test('highlights exact characters as the page’s own selection, painted while t
   const missing = await replay({ value: 'Not on this page' });
   assert.equal(missing.state, 'waiting');
 });
+
+test('a step inside a panel that scrolls by itself scrolls the panel, and the cursor lands on it', async () => {
+  await page.setContent(`<!doctype html><body style="margin:0;font:16px sans-serif">
+    <aside id="drawer" style="position:fixed;right:0;top:0;width:420px;height:400px;overflow:auto;border:1px solid #ccc">
+      <h2>Job details</h2>
+      <div style="height:1500px">Long description</div>
+      <p id="deep">Fixing Errors and Expanding Features deep in the drawer</p>
+      <button type="button" id="apply" onclick="this.textContent='Clicked'">Save job</button>
+    </aside>
+  </body>`);
+  await page.addScriptTag({ path: agentFile });
+  const under = () =>
+    page.evaluate(() => {
+      const cursor = document.querySelector('[data-luckyplans-cursor]');
+      const at = /translate\(([\d.-]+)px, ([\d.-]+)px\)/.exec(cursor?.style.transform ?? '');
+      const top = at ? document.elementFromPoint(Number(at[1]), Number(at[2])) : null;
+      return top?.id || top?.tagName || null;
+    });
+  const step = (request) =>
+    page.evaluate((r) => globalThis.__luckyplansAgent.replayPaced(r), {
+      control: true,
+      target: null,
+      ...request,
+    });
+
+  // On screen as far as the window goes, but out of sight in the drawer.
+  const clicked = await step({ kind: 'click', target: { kind: 'button', label: 'Save job' } });
+  assert.equal(clicked.state, 'done', clicked.message);
+  assert.ok(await page.$eval('#drawer', (el) => el.scrollTop > 1_000));
+  assert.equal(await under(), 'apply');
+
+  // Back to the top, then text deep in the drawer: the drawer scrolls to it too.
+  await page.$eval('#drawer', (el) => (el.scrollTop = 0));
+  const marked = await step({ kind: 'highlight', value: 'Fixing Errors … the drawer' });
+  assert.equal(marked.state, 'done', marked.message);
+  assert.ok(await page.$eval('#drawer', (el) => el.scrollTop > 1_000));
+  assert.equal(await under(), 'deep');
+
+  // Pointing at something (the analyst's "show") needs no control, and goes there too.
+  await page.$eval('#drawer', (el) => (el.scrollTop = 0));
+  const capture = await extract();
+  const save = capture.elements.find((e) => e.label === 'Clicked' || e.label === 'Save job');
+  const shown = await page.evaluate((r) => globalThis.__luckyplansAgent.actPaced(r), {
+    action: 'highlight',
+    ref: save.ref,
+    control: false,
+  });
+  assert.equal(shown.ok, true, shown.message);
+  assert.ok(await page.$eval('#drawer', (el) => el.scrollTop > 1_000));
+  assert.equal(await under(), 'apply');
+});
