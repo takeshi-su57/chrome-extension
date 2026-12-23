@@ -247,12 +247,12 @@ export interface PageAgentOptions {
 
 /** One step of a replay, as the background asks for it (page-replay.ts). */
 export interface ReplayStepRequest {
-  /** click, type, select, press, or manual (the person does it; the agent watches). */
+  /** click, type, select, press, highlight (select text), or manual (the person does it; the agent watches). */
   kind: string;
   /** The background's switch: without it, nothing is replayed. */
   control: boolean;
   target: Partial<RecordedTarget> | null;
-  /** type: the text. select: the option. press: the key. */
+  /** type: the text. select: the option. press: the key. highlight: the text to select. */
   value?: string | null;
   /** click: what a checkbox or radio button is to be afterwards. */
   expectChecked?: boolean | null;
@@ -1337,6 +1337,7 @@ export function createPageAgent(
     type: 'Typing into',
     select: 'Choosing in',
     press: 'Pressing a key on',
+    highlight: 'Selecting text in',
   };
 
   async function actPaced(request: PageActionRequest): Promise<PageActionResult> {
@@ -1381,6 +1382,8 @@ export function createPageAgent(
     const ready = replay({ ...request, probe: true });
     const el = ready.state === 'done' && ready.ref ? byRef.get(ready.ref)?.deref() : null;
     if (!el) return replay(request);
+    // Text to select may be anywhere on the page: the cursor goes where it is.
+    if (request.kind === 'highlight') await bringIntoView(el);
     await approach(el, request.summary ?? `${VERBS[request.kind] ?? 'Acting on'} ${describe(el)}`);
     if (
       request.kind === 'type' &&
@@ -1896,6 +1899,176 @@ export function createPageAgent(
     return false;
   };
 
+  // ── Selecting text, as a person dragging over it ──────────────────────────
+
+  /** One character as it is compared: spaces dropped, quotes and dashes alike, lower case for the loose pass. */
+  const foldChar = (ch: string, loose: boolean): string => {
+    if (/\s/.test(ch)) return '';
+    const plain = ch
+      .replace(/[\u2018\u2019\u201B\u2032]/, "'")
+      .replace(/[\u201C\u201D\u201F\u2033]/, '"')
+      .replace(/[\u2010-\u2015\u2212]/, '-');
+    return loose ? plain.toLowerCase() : plain;
+  };
+
+  /**
+   * The rendered text of the page as one string without spaces, with where
+   * each character came from: spaces and line breaks differ between what the
+   * page shows and what a model copies from a capture, so they are ignored.
+   * Text in the extension's own notices, in scripts and in hidden elements is
+   * left out.
+   */
+  const pageText = (loose: boolean, from: Element | null) => {
+    const chars: string[] = [];
+    const at: { node: Text; offset: number }[] = [];
+    const shown = new Map<Element, boolean>();
+    const visible = (el: Element): boolean => {
+      let seen = shown.get(el);
+      if (seen === undefined) {
+        seen =
+          !el.closest(`script, style, noscript, template, [${NOTICE}]`) &&
+          (typeof el.checkVisibility === 'function'
+            ? el.checkVisibility({ visibilityProperty: true })
+            : isVisible(el));
+        shown.set(el, seen);
+      }
+      return seen;
+    };
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (
+      let node = walker.nextNode() as Text | null;
+      node;
+      node = walker.nextNode() as Text | null
+    ) {
+      const parent = node.parentElement;
+      if (!parent || !visible(parent)) continue;
+      // Named where to start: the text from that element on.
+      if (
+        from &&
+        !from.contains(node) &&
+        !(from.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)
+      ) {
+        continue;
+      }
+      const data = node.data;
+      for (let i = 0; i < data.length; i++) {
+        const ch = foldChar(data.charAt(i), loose);
+        if (!ch) continue;
+        chars.push(ch);
+        at.push({ node, offset: i });
+      }
+    }
+    return { text: chars.join(''), at };
+  };
+
+  const fold = (text: string, loose: boolean): string => {
+    // By UTF-16 unit, as the page's text nodes are counted.
+    let out = '';
+    for (let i = 0; i < text.length; i++) out += foldChar(text.charAt(i), loose);
+    return out;
+  };
+
+  /** "first words … last words": from the start of one through the end of the other. */
+  const ELLIPSIS = /\s+(?:\u2026|\.{3})\s+/;
+
+  /**
+   * The range of the page that reads `wanted`, the first from `from` on, or
+   * why there is none. The text exactly first, then with letters in any case.
+   */
+  const findText = (wanted: string, from: Element | null): Range | string => {
+    const whole = fold(wanted, false);
+    if (!whole) return 'The step does not say which text to highlight';
+    const parts = wanted.split(ELLIPSIS);
+    const [first = '', last = ''] = parts;
+    const ends: [string, string] | null =
+      parts.length === 2 && fold(first, false) && fold(last, false) ? [first, last] : null;
+    const shown = clean(wanted, 80) ?? '';
+    for (const loose of [false, true]) {
+      const page = pageText(loose, from);
+      const span = (start: number, length: number): Range => {
+        const first = page.at[start];
+        const last = page.at[start + length - 1];
+        const range = document.createRange();
+        if (first && last) {
+          range.setStart(first.node, first.offset);
+          range.setEnd(last.node, last.offset + 1);
+        }
+        return range;
+      };
+      const exact = page.text.indexOf(fold(wanted, loose));
+      if (exact >= 0) return span(exact, fold(wanted, loose).length);
+      if (ends) {
+        const head = fold(ends[0], loose);
+        const tail = fold(ends[1], loose);
+        const start = page.text.indexOf(head);
+        const end = start < 0 ? -1 : page.text.indexOf(tail, start + head.length);
+        if (start >= 0 && end >= 0) return span(start, end + tail.length - start);
+        if (start >= 0)
+          return `The page reads “${clean(ends[0], 60) ?? ''}” but not “${clean(ends[1], 60) ?? ''}” after it`;
+      }
+    }
+    return `Nothing on the page reads “${shown}”`;
+  };
+
+  const SELECTION_PAINT = 'luckyplans-selection';
+
+  /**
+   * Makes the range the page's own selection, as if the person had dragged
+   * over it, and paints it the colour of a selection, so it still shows while
+   * the person is in the side panel. The paint goes when the selection does.
+   */
+  const selectRange = (range: Range) => {
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused.matches('input, textarea, select'))
+      focused.blur();
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    const highlights = (globalThis as { CSS?: { highlights?: Map<string, unknown> } }).CSS
+      ?.highlights;
+    const Paint = (globalThis as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight;
+    if (!highlights || !Paint) return;
+    if (!document.getElementById(SELECTION_PAINT)) {
+      const style = document.createElement('style');
+      style.id = SELECTION_PAINT;
+      style.textContent = `::highlight(${SELECTION_PAINT}) { background-color: Highlight; color: HighlightText; }`;
+      document.documentElement.append(style);
+    }
+    highlights.set(SELECTION_PAINT, new Paint(range));
+    const same = (other: Range) =>
+      other.compareBoundaryPoints(Range.START_TO_START, range) === 0 &&
+      other.compareBoundaryPoints(Range.END_TO_END, range) === 0;
+    const gone = () => {
+      const now = window.getSelection();
+      if (now?.rangeCount && same(now.getRangeAt(0))) return;
+      highlights.delete(SELECTION_PAINT);
+      document.removeEventListener('selectionchange', gone);
+    };
+    // addRange's own selectionchange comes after this: it finds the same range.
+    document.addEventListener('selectionchange', gone);
+  };
+
+  /** A highlight step: find the text (from the step's element on, if it names one) and select it. */
+  const highlightStep = (request: ReplayStepRequest): ReplayStepResult => {
+    let from: Element | null = null;
+    if (request.target) {
+      const found = locate(request.target);
+      if (!(found instanceof Element)) return { state: 'waiting', message: found, ref: null };
+      from = found;
+    }
+    const range = findText(request.value ?? '', from);
+    if (typeof range === 'string') return { state: 'waiting', message: range, ref: null };
+    const holder = range.startContainer.parentElement;
+    const ref = holder ? refOf(holder) : null;
+    if (request.probe) return { state: 'done', message: null, ref };
+    if (holder) scrollTo(holder);
+    selectRange(range);
+    const chosen = range.toString();
+    const message = `Highlighted ${String(chosen.length)} characters: “${clean(chosen, 60) ?? ''}”`;
+    notice(`Replay: ${message}`);
+    return { state: 'done', message, ref };
+  };
+
   function replay(request: ReplayStepRequest): ReplayStepResult {
     acting = true;
     try {
@@ -1918,6 +2091,7 @@ export function createPageAgent(
         'Page control is off: the person at this browser turns it on in the extension',
       );
     }
+    if (kind === 'highlight') return highlightStep(request);
     if (!['click', 'type', 'select', 'press', 'manual'].includes(kind)) {
       return answer('failed', `Unknown step “${kind}”`);
     }

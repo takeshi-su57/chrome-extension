@@ -346,8 +346,8 @@ and asks again (`page-agent-run-runner.ts`). Whose and where, consent, and
 every guard of page control are as for a replay. What is particular:
 
 - **What an action is.** One of: open an address, switch to a tab already
-  open, click, type, select, press a key, read named fields, ask the person,
-  rest. A switch names words the tab's address or title holds; only an
+  open, click, type, select, press a key, highlight text, read named fields,
+  ask the person, rest. A switch names words the tab's address or title holds; only an
   ordinary `http(s)` page that is not LuckyPlans itself can be switched to,
   and it becomes the shared tab (as the web app's tab switch does), so the
   person sees where the agent works. `cleanAction` checks
@@ -355,6 +355,16 @@ every guard of page control are as for a replay. What is particular:
   addresses, an element only as a description (kind, label, position among
   its likes), every text cut to size. No selector, HTML or code is taken,
   and an action of a kind this version does not know ends the run.
+- **Highlighting text.** A `highlight` step names text the page shows (or
+  "first words … last words") and, optionally, an element to start looking
+  from. The page agent finds it in the rendered text (hidden elements,
+  scripts and the extension's own notices left out; spaces, quote styles and
+  then letter case ignored) and makes it the page's own selection, as if the
+  person had dragged over it, painted with the CSS Custom Highlight API so it
+  shows while the side panel has focus. The paint goes when the selection
+  changes. Nothing is copied, typed or clicked, and nothing leaves the page
+  but the number of characters selected and their first words. Like every
+  run step it needs page control on.
 - **"The first one" is a place, not a selector.** A step may name an item of
   a list by its number, with the heading above the list. The page agent finds
   the list itself (repeated siblings), and in the item the control with the

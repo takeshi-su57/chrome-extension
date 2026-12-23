@@ -344,3 +344,39 @@ test('shown as it happens: a drawn cursor travels there, text is typed key by ke
   assert.equal(secret.caption, null);
   assert.equal(await page.$eval('[name=pw]', (el) => el.value), '');
 });
+
+test('highlights exact characters as the page’s own selection, painted while the page has no focus', async () => {
+  const replay = (request) =>
+    page.evaluate((r) => globalThis.__luckyplansAgent.replay(r), {
+      kind: 'highlight',
+      control: true,
+      target: null,
+      ...request,
+    });
+  const result = await replay({ value: 'Create your … balance: 1,204.5' });
+  assert.equal(result.state, 'done', result.message);
+  const shown = await page.evaluate(() => ({
+    selected: getSelection().toString().replace(/\s+/g, ' '),
+    painted: CSS.highlights.has('luckyplans-selection'),
+    style: getComputedStyle(document.getElementById('title')).color,
+  }));
+  assert.equal(shown.selected, 'Create your account Total balance: 1,204.5');
+  assert.equal(shown.painted, true);
+
+  // Text far below is scrolled to.
+  assert.equal((await replay({ value: 'Far away' })).state, 'done');
+  assert.ok(await page.evaluate(() => scrollY > 2_000));
+
+  // The person selecting something else takes the paint away.
+  await page.evaluate(() => {
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById('balance'));
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  });
+  await page.evaluate(() => new Promise((done) => setTimeout(done, 50)));
+  assert.equal(await page.evaluate(() => CSS.highlights.has('luckyplans-selection')), false);
+
+  const missing = await replay({ value: 'Not on this page' });
+  assert.equal(missing.state, 'waiting');
+});

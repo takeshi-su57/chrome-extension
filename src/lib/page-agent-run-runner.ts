@@ -218,6 +218,8 @@ function words(action: RunAction): string {
     return `type ${String((action.value ?? '').length)} characters into ${on}`;
   }
   if (action.kind === 'select') return `choose “${(action.value ?? '').slice(0, 60)}” in ${on}`;
+  if (action.kind === 'highlight')
+    return `select “${(action.value ?? '').slice(0, 60)}” on the page`;
   return `press ${action.value ?? 'a key'} on ${on}`;
 }
 
