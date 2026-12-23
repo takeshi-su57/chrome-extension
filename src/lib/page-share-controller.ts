@@ -195,6 +195,10 @@ export class PageShareController {
     // Control never outlives sharing: it is turned on again by hand.
     await pageControlItem.setValue(false);
     await this.showLook();
+    // A publish already on its way goes first: else it could reach the server after the stop and share again.
+    for (let waited = 0; this.busy && waited < 10_000; waited += 100) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
     const session = await this.session();
     if (session) {
       // Tell the server once, so it forgets the capture.
@@ -400,6 +404,8 @@ export class PageShareController {
       snapshot,
       lastSent: this.lastSent,
     });
+    // Sharing was turned off while the page was captured: nothing more is sent.
+    if (!this.running) return;
     try {
       await this.send(session, { ...identity, ...input });
       this.lastSent = sent;
