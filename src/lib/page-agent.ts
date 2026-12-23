@@ -1261,10 +1261,35 @@ export function createPageAgent(
     }
   };
 
+  /**
+   * Whether a person sees the whole element now (or as much of a tall one as
+   * fits): inside the window, and inside every panel around it that scrolls
+   * or clips by itself (a drawer, a list, a dialog), which may have it out of
+   * sight while it is on screen as far as the window goes.
+   */
   const inView = (el: Element) => {
     const rect = el.getBoundingClientRect();
+    let top = 0;
+    let left = 0;
+    let bottom = innerHeight;
+    let right = innerWidth;
+    for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
+      const { overflowX, overflowY } = getComputedStyle(box);
+      if (overflowX === 'visible' && overflowY === 'visible') continue;
+      const edge = box.getBoundingClientRect();
+      top = Math.max(top, edge.top);
+      left = Math.max(left, edge.left);
+      bottom = Math.min(bottom, edge.bottom);
+      right = Math.min(right, edge.right);
+    }
+    // Taller or wider than what shows it: its start in view is enough.
+    const fitsDown = rect.height <= bottom - top;
+    const fitsAcross = rect.width <= right - left;
     return (
-      rect.top >= 0 && rect.left >= 0 && rect.bottom <= innerHeight && rect.right <= innerWidth
+      rect.top >= top - 1 &&
+      rect.left >= left - 1 &&
+      (fitsDown ? rect.bottom <= bottom + 1 : rect.top < bottom - 40) &&
+      (fitsAcross ? rect.right <= right + 1 : rect.left < right - 40)
     );
   };
 
@@ -1354,6 +1379,15 @@ export function createPageAgent(
         }
       });
       return result;
+    }
+    if (action === 'highlight') {
+      // Pointing at something needs no control: the page goes there and the cursor shows it.
+      const found = resolve(request);
+      if (found instanceof Element && isVisible(found)) {
+        await bringIntoView(found);
+        await approach(found, request.caption ?? `Pointing at ${describe(found)}`);
+      }
+      return act(request);
     }
     if (!(CONTROL_ACTIONS as readonly string[]).includes(action) || !request.control) {
       return act(request);
