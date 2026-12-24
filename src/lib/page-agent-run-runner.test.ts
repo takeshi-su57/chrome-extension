@@ -345,3 +345,174 @@ describe('runAgentRun', () => {
     expect(w.reports).toEqual([]);
   });
 });
+
+describe('review fixes', () => {
+  it('opens an address its site sends on elsewhere (www, a path of its own)', async () => {
+    let now = 0;
+    const reports: { state: string; message: string | null }[] = [];
+    const script = [
+      act(1, { kind: 'open', value: 'https://jobs.example/find', target: null }),
+      over(),
+    ];
+    let at = 0;
+    const outcome = await runAgentRun({
+      now: () => now,
+      sleep: (ms) => {
+        now += ms;
+        return Promise.resolve();
+      },
+      random: () => 0,
+      halted: () => Promise.resolve(null),
+      takeAction: () => true,
+      open: () => Promise.resolve(),
+      // The site answered with its own address.
+      location: () =>
+        Promise.resolve({ url: 'https://www.jobs.example/nx/find-work/', loading: false }),
+      step: () => Promise.resolve(null),
+      next: () => Promise.resolve(script[at]),
+      report: (input) => {
+        reports.push(input);
+        at += 1;
+        return Promise.resolve(true);
+      },
+      switchTab: () => Promise.resolve(null),
+      read: () => Promise.resolve(null),
+      publish: () => Promise.resolve(),
+      progress: () => Promise.resolve(),
+      answered: () => null,
+    });
+    expect(outcome.status).toBe('done');
+    expect(reports.map((r) => r.state)).toEqual(['done']);
+  });
+
+  it('tells the server it is there during a long pause before a step', async () => {
+    const long = { pauseMinSeconds: 400, pauseMaxSeconds: 400 };
+    const w = world([act(1), act(2, long), over()]);
+    expect((await w.run).status).toBe('done');
+    // Slept in pieces, never in one go.
+    expect(Math.max(...w.sleeps)).toBeLessThanOrEqual(PAGE_AGENT_RUN.pausePieceMs);
+    expect(w.reports.map((r) => r.seq)).toEqual([1, 2]);
+  });
+
+  it('asks the server during a long pause, and stops when the run is over there', async () => {
+    let calls = 0;
+    let now = 0;
+    const outcome = await runAgentRun({
+      now: () => now,
+      sleep: (ms) => {
+        now += ms;
+        return Promise.resolve();
+      },
+      random: () => 0,
+      halted: () => Promise.resolve(null),
+      takeAction: () => true,
+      open: () => Promise.resolve(),
+      location: () => Promise.resolve({ url: 'https://a.example/', loading: false }),
+      step: () => Promise.resolve({ state: 'done', message: 'Clicked', ref: 'e1' }),
+      next: () => {
+        calls += 1;
+        if (calls === 1) return Promise.resolve(act(1));
+        if (calls === 2)
+          return Promise.resolve(act(2, { pauseMinSeconds: 400, pauseMaxSeconds: 400 }));
+        // The heartbeat: stopped from the web app meanwhile.
+        return Promise.resolve(act(2, { status: 'stopped' }));
+      },
+      report: () => Promise.resolve(true),
+      switchTab: () => Promise.resolve(null),
+      read: () => Promise.resolve(null),
+      publish: () => Promise.resolve(),
+      progress: () => Promise.resolve(),
+      answered: () => null,
+    });
+    expect(outcome).toMatchObject({ status: 'stopped', steps: 2 });
+    // One heartbeat after a minute ended it: the pause was not waited out.
+    expect(calls).toBe(3);
+    expect(now).toBeLessThan(120_000);
+  });
+
+  it('asks the person when the element found reads like it commits them, though the step did not', async () => {
+    const page = (request: { probe?: boolean }): ReplayStepResult =>
+      request.probe
+        ? {
+            state: 'done',
+            message: null,
+            ref: 'e1',
+            found: {
+              kind: 'button',
+              type: null,
+              name: 'primary',
+              label: 'Place order',
+              placeholder: null,
+              text: 'Place order',
+              searches: false,
+            },
+          }
+        : { state: 'done', message: 'Clicked', ref: 'e1' };
+    const declined = world([act(1, { target: { kind: 'button', label: 'Continue' } }), over()], {
+      page,
+      answers: () => 'no',
+    });
+    await declined.run;
+    expect(declined.reports).toMatchObject([{ seq: 1, state: 'failed', message: 'You declined' }]);
+    // Looked, asked, and never acted.
+    expect(declined.requests.every((r) => r.probe)).toBe(true);
+    expect(declined.progress.some((p) => p.waitingForYou && /Place order/.test(p.ask ?? ''))).toBe(
+      true,
+    );
+
+    const agreed = world([act(1, { target: { kind: 'button', label: 'Continue' } }), over()], {
+      page,
+      answers: () => 'yes',
+    });
+    await agreed.run;
+    expect(agreed.reports).toMatchObject([{ seq: 1, state: 'done' }]);
+    expect(agreed.requests.some((r) => !r.probe)).toBe(true);
+  });
+
+  it('does not ask twice when the step already waited for the person', async () => {
+    const w = world([act(1, { target: { kind: 'button', label: 'Send' } }), over()], {
+      page: (request) =>
+        request.probe
+          ? {
+              state: 'done',
+              message: null,
+              ref: 'e1',
+              found: {
+                kind: 'button',
+                type: 'submit',
+                name: null,
+                label: 'Send',
+                placeholder: null,
+                text: 'Send',
+                searches: false,
+              },
+            }
+          : { state: 'done', message: 'Clicked', ref: 'e1' },
+      answers: () => 'yes',
+    });
+    await w.run;
+    expect(w.progress.filter((p) => p.waitingForYou === true)).toHaveLength(1);
+    expect(w.reports).toMatchObject([{ seq: 1, state: 'done' }]);
+  });
+
+  it('waits for the person before an open, a tab switch and a read their owner marked', async () => {
+    const script = [
+      act(1, { kind: 'open', value: 'https://a.example/logout', target: null, confirm: true }),
+      act(2, { kind: 'tab', value: 'a.example', target: null, confirm: true }),
+      act(3, { kind: 'read', target: null, confirm: true, fields: [{ name: 'title' }] }),
+      over(),
+    ];
+    const no = world(script, {
+      answers: () => 'no',
+      tabs: [{ url: 'https://a.example/', title: 'A' }],
+    });
+    await no.run;
+    expect(no.reports.map((r) => [r.seq, r.state])).toEqual([
+      [1, 'failed'],
+      [2, 'failed'],
+      [3, 'failed'],
+    ]);
+    expect(no.switched).toEqual([]);
+    expect(no.published()).toBe(0);
+  });
+});

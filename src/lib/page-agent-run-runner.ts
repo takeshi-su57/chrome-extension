@@ -16,6 +16,7 @@
 import type { PageReadRequest, PageReadResult } from './page-agent';
 import {
   cleanAction,
+  foundLooksConsequential,
   PAGE_AGENT_RUN,
   type PageAgentRunState,
   type RunAction,
@@ -134,8 +135,7 @@ export async function runAgentRun(deps: RunDeps): Promise<RunOutcome> {
     });
     if (fresh && steps > 1) {
       const [low, high] = action.pauseMs ?? PAGE_AGENT_RUN.stepGapMs;
-      await deps.sleep(low + deps.random() * (high - low));
-      const halted = await deps.halted();
+      const halted = await pause(low + deps.random() * (high - low), deps);
       if (halted) return { status: 'stopped', message: halted, steps };
     }
     const outcome = await perform(action, deps);
@@ -160,6 +160,34 @@ export async function runAgentRun(deps: RunDeps): Promise<RunOutcome> {
   }
 }
 
+/**
+ * The pause before a step. A long one is slept in pieces: the server closes
+ * a run it has not heard from for five minutes, so it is asked now and then
+ * (the same step comes back), and a stop is noticed without waiting it out.
+ * Why the run may not go on, or null.
+ */
+async function pause(ms: number, deps: RunDeps): Promise<string | null> {
+  const until = deps.now() + ms;
+  let heard = deps.now();
+  let left = ms;
+  while (left > 0) {
+    await deps.sleep(Math.min(left, PAGE_AGENT_RUN.pausePieceMs));
+    const halted = await deps.halted();
+    if (halted) return halted;
+    left = Math.max(until - deps.now(), 0);
+    if (left > 0 && deps.now() - heard >= PAGE_AGENT_RUN.heartbeatMs) {
+      heard = deps.now();
+      try {
+        const now = cleanAction(await deps.next());
+        if (typeof now !== 'string' && now.status !== 'running') return STOPPED_REMOTELY;
+      } catch {
+        // The next heartbeat may get through.
+      }
+    }
+  }
+  return null;
+}
+
 type Performed =
   | { ok: true; message: string | null; values?: string }
   | { ok: false; message: string }
@@ -173,8 +201,6 @@ async function perform(action: RunAction, deps: RunDeps): Promise<Performed> {
       deps,
     );
   }
-  if (action.kind === 'read') return read(action, deps);
-  if (action.kind === 'tab') return switchTab(action.value ?? '', deps);
   if (action.confirm) {
     const agreed = await person(
       `The agent is about to ${words(action)}. Nothing is done until you agree`,
@@ -184,6 +210,8 @@ async function perform(action: RunAction, deps: RunDeps): Promise<Performed> {
     if (!('ok' in agreed) || !agreed.ok) return agreed;
     await deps.progress({ waitingForYou: false, ask: null, canDecline: false });
   }
+  if (action.kind === 'read') return read(action, deps);
+  if (action.kind === 'tab') return switchTab(action.value ?? '', deps);
   const step: ReplayStep = {
     index: action.seq,
     kind: action.kind as ReplayStep['kind'],
@@ -203,7 +231,24 @@ async function perform(action: RunAction, deps: RunDeps): Promise<Performed> {
     continued: () => false,
   };
   const outcome: StepOutcome =
-    action.kind === 'open' ? await openStep(step, stepDeps) : await actStep(step, stepDeps);
+    action.kind === 'open'
+      ? // A taught step has no recording that says where the site sends its address on to.
+        await openStep(step, stepDeps, { anywhereOnSite: true })
+      : await actStep(step, stepDeps, {
+          // Asked once more of the element as the page has it: it may read otherwise than the step said.
+          before: async (found) => {
+            if (action.confirm || !foundLooksConsequential(found, action, action.target))
+              return null;
+            const agreed = await person(
+              `The agent is about to ${words(action)}, which on this page reads “${(found?.label ?? found?.text ?? found?.name ?? '').slice(0, 80)}” and looks like it sends or changes something. Nothing is done until you agree`,
+              { ms: PAGE_AGENT_RUN.confirmMs, canDecline: true, late: 'Nobody agreed in time' },
+              deps,
+            );
+            if (!('ok' in agreed) || !agreed.ok) return agreed;
+            await deps.progress({ waitingForYou: false, ask: null, canDecline: false });
+            return null;
+          },
+        });
   if ('halted' in outcome) return outcome;
   return outcome.ok
     ? { ok: true, message: outcome.message }
@@ -212,6 +257,9 @@ async function perform(action: RunAction, deps: RunDeps): Promise<Performed> {
 
 /** What a step that waits for the person is about to do, in words. Never the text it types. */
 function words(action: RunAction): string {
+  if (action.kind === 'open') return `open ${(action.value ?? '').slice(0, 120)}`;
+  if (action.kind === 'tab') return `switch to the tab “${(action.value ?? '').slice(0, 60)}”`;
+  if (action.kind === 'read') return 'read this page';
   const on = targetWords(action.target);
   if (action.kind === 'click') return `click ${on}`;
   if (action.kind === 'type') {

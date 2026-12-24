@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  sameSite,
   cleanPlan,
   cleanRepairStep,
   isWebAddress,
@@ -177,5 +178,21 @@ describe('workflow plans', () => {
     expect(cleanRepairStep(original, { target: null })).toBeNull();
     expect(cleanRepairStep(original, null)).toBeNull();
     expect(targetWords(fixed?.target ?? null)).toBe('textbox “Title”');
+  });
+});
+
+describe('sameSite', () => {
+  it('is the site an address names, wherever on it the page ended up', () => {
+    expect(sameSite('https://linkedin.com/jobs', 'https://www.linkedin.com/jobs/')).toBe(true);
+    expect(sameSite('https://a.example/x', 'https://a.example/login?next=%2Fx')).toBe(true);
+    expect(sameSite('http://a.example/', 'https://a.example/')).toBe(true);
+  });
+  it('is not another site, a downgrade to http, or no address at all', () => {
+    expect(sameSite('https://a.example/', 'https://accounts.other.example/login')).toBe(false);
+    expect(sameSite('https://a.example/', 'https://a.example.evil.test/')).toBe(false);
+    expect(sameSite('https://a.example/', 'http://a.example/')).toBe(false);
+    expect(sameSite('https://a.example/', 'https://a.example:8443/')).toBe(false);
+    expect(sameSite('https://a.example/', null)).toBe(false);
+    expect(sameSite('https://a.example/', 'chrome://newtab/')).toBe(false);
   });
 });

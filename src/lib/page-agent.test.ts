@@ -5,6 +5,7 @@ import {
   createPageAgent,
   installPageAgent,
   looksLikeSecret,
+  SECRET_NAME,
   PAGE_LIMITS,
   type PageActionRequest,
   type PageAgent,
@@ -402,5 +403,60 @@ describe('installing', () => {
     expect(result).toEqual({ ok: true, message: null, ref: null });
     // Chrome sends only this function's source: it must not lean on the module.
     expect(callPageAgent.toString()).not.toMatch(/PAGE_|__vite|import\(/);
+  });
+});
+
+describe('what reads like a secret', () => {
+  it('knows codes, keys, tokens and account numbers by the field’s name', () => {
+    for (const name of [
+      'Password',
+      'Verification code',
+      'Security code',
+      'Authenticator code',
+      'One-time code',
+      'otp_code',
+      'otpCode',
+      'user_pin',
+      'pin_code',
+      'PIN',
+      'API key',
+      'access_token',
+      'Refresh token',
+      'ccnum',
+      'Card no',
+      'SSN',
+      'Social security number',
+      'IBAN',
+      'Account number',
+      'Routing no',
+    ])
+      expect(SECRET_NAME.test(name), name).toBe(true);
+  });
+  it('leaves ordinary fields alone', () => {
+    for (const name of [
+      'Email',
+      'First name',
+      'Title',
+      'Shipping address',
+      'Opinion',
+      'Spinner',
+      'Postal code',
+      'Country code',
+      'Company',
+      'Message',
+      'Search',
+    ])
+      expect(SECRET_NAME.test(name), name).toBe(false);
+  });
+  it('knows a key by its shape, whatever the field', () => {
+    expect(looksLikeSecret(`sk-${'a1B2'.repeat(8)}`)).toBe(true);
+    expect(looksLikeSecret(`ghp_${'a1B2'.repeat(9)}`)).toBe(true);
+    expect(looksLikeSecret('xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPP')).toBe(true);
+    expect(looksLikeSecret('5'.repeat(88))).toBe(true);
+    expect(looksLikeSecret('-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END')).toBe(
+      true,
+    );
+    for (const plain of ['sk-short', 'hello world', 'https://a.example/path?x=1', '0'.repeat(88)])
+      expect(looksLikeSecret(plain), plain).toBe(false);
   });
 });

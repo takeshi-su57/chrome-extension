@@ -384,3 +384,38 @@ describe('replay: an item of a list', () => {
     expect(heard.count).toBe(1);
   });
 });
+
+describe('what a probe found', () => {
+  it('says what the element is and reads now, and whether it sends its form', () => {
+    const create = replay({ target: target({ label: 'Create' }), probe: true });
+    expect(create).toMatchObject({
+      state: 'done',
+      found: { kind: 'button', type: 'submit', label: 'Create', searches: false },
+    });
+    const star = replay({ target: target({ label: 'Star 9', name: 'star' }), probe: true });
+    // Found by its name: it reads something else than the step said.
+    expect(star.found).toMatchObject({ kind: 'button', type: 'button', label: 'Star 41' });
+  });
+
+  it('knows a search form, and says nothing of an element when it acts', () => {
+    document.body.innerHTML =
+      '<form role="search"><input name="q" aria-label="Jobs" /><button type="submit">Go</button></form>';
+    agent = createPageAgent(null, { recordUntrusted: true });
+    expect(replay({ target: target({ label: 'Go' }), probe: true }).found).toMatchObject({
+      type: 'submit',
+      searches: true,
+    });
+    expect(
+      replay({
+        kind: 'press',
+        value: 'Enter',
+        target: { kind: 'input', label: 'Jobs' },
+        probe: true,
+      }).found,
+    ).toMatchObject({ kind: 'input', searches: true });
+    el('form').addEventListener('submit', (event) => {
+      event.preventDefault();
+    });
+    expect(replay({ target: target({ label: 'Go' }) }).found).toBeUndefined();
+  });
+});

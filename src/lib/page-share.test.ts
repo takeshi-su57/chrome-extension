@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import type { BrowserSnapshotInput } from './api';
 import {
+  heldAfterRefusal,
+  isSignInRefusal,
+  PAGE_SHARE,
+  withoutQuery,
   buildPublish,
   chooseSharedTab,
   cleanPageText,
@@ -449,5 +453,44 @@ describe('findTab', () => {
     expect(findTab(tabs, 'upwork.com', 3, 1)?.id).toBe(3);
     expect(findTab(tabs, 'upwork.com', null, 2)?.id).toBe(4);
     expect(findTab(tabs, 'upwork.com', null, 1)?.id).toBe(4);
+  });
+});
+
+describe('other tabs’ addresses', () => {
+  const tab = (id: number, url: string) => ({ id, windowId: 1, title: 't', url, active: id === 1 });
+  it('go without query and fragment; only the shared tab’s goes whole', () => {
+    const tabs = [
+      tab(1, 'https://a.example/search?q=shoes#top'),
+      tab(2, 'https://mail.example/reset?token=abc123'),
+      tab(3, 'https://b.example/cb#access_token=xyz'),
+    ];
+    expect(toTabInputs(tabs, 1).map((t) => t.url)).toEqual([
+      'https://a.example/search?q=shoes#top',
+      'https://mail.example/reset',
+      'https://b.example/cb',
+    ]);
+    // Nothing shared: none goes whole.
+    expect(toTabInputs(tabs).map((t) => t.url)).toEqual([
+      'https://a.example/search',
+      'https://mail.example/reset',
+      'https://b.example/cb',
+    ]);
+    expect(withoutQuery('https://a.example/')).toBe('https://a.example/');
+  });
+});
+
+describe('a refused sign-in', () => {
+  it('is known by what the server says', () => {
+    expect(isSignInRefusal('PublishBrowserShare: Unauthorized')).toBe(true);
+    expect(isSignInRefusal('unauthorised')).toBe(true);
+    expect(isSignInRefusal('Failed to fetch')).toBe(false);
+  });
+  it('holds publishing until a new sign-in or the wait is over', () => {
+    const refused = { accessToken: 'old', until: 1_000 + PAGE_SHARE.refusedRetryMs };
+    expect(heldAfterRefusal(refused, 'old', 2_000)).toBe(true);
+    expect(heldAfterRefusal(refused, 'old', refused.until)).toBe(false);
+    expect(heldAfterRefusal(refused, 'new', 2_000)).toBe(false);
+    expect(heldAfterRefusal(null, 'old', 2_000)).toBe(false);
+    expect(PAGE_SHARE.refusedRetryMs).toBeGreaterThanOrEqual(5 * 60_000);
   });
 });

@@ -274,11 +274,26 @@ export interface PageReadResult {
   missing: string[];
 }
 
+/** What the element a step found on the page is and reads, now: not what the step said of it. */
+export interface FoundElement {
+  kind: string | null;
+  /** "submit" for a button that sends its form. */
+  type: string | null;
+  name: string | null;
+  label: string | null;
+  placeholder: string | null;
+  text: string | null;
+  /** It is in a form or a region for searching. */
+  searches: boolean;
+}
+
 export interface ReplayStepResult {
   /** waiting: not possible yet (the element is not there, is covered, or the person has not done their part). */
   state: 'done' | 'waiting' | 'failed';
   message: string | null;
   ref: string | null;
+  /** With a probe that found its element: what that element is, so the caller can ask the person first. */
+  found?: FoundElement;
 }
 
 export interface PageAgent {
@@ -324,8 +339,9 @@ const TYPEABLE_INPUTS = [
   'week',
 ];
 const SECRET_AUTOCOMPLETE = /\b(cc-[a-z-]+|current-password|new-password|one-time-code)\b/i;
-const SECRET_NAME =
-  /pass(word|code|phrase)|passwd|seed|mnemonic|recovery|private.?key|secret|cvv|cvc|card.?number|\botp\b|2fa|\bpin\b/i;
+/** The same names as the server's (be browser-share.actions.ts): a field one of them fits is never typed into, read or recorded. */
+export const SECRET_NAME =
+  /pass(word|code|phrase)|passwd|seed|mnemonic|recovery|private.?key|secret|cvv|cvc|card.?(number|num|no)\b|ccnum|(^|[^a-z])otp([^a-z]|$)|otp.?code|2fa|(^|[^a-z])pin([^a-z]|$)|pin.?code|one.?time|(verification|security|auth(entication|enticator)?|access|sms|login).?code|(api|access|auth|bearer|refresh|session).?(key|token)|\bssn\b|social.?security|\biban\b|(account|routing).?(number|no)\b/i;
 const MARK = 'data-luckyplans-highlight';
 const NOTICE = 'data-luckyplans-notice';
 const CURSOR = 'data-luckyplans-cursor';
@@ -342,15 +358,22 @@ const fail = (message: string): PageActionResult => ({ ok: false, message, ref: 
 export function looksLikeSecret(value: string): boolean {
   const text = value.trim();
   if (/^(0x)?[0-9a-f]{64}$/i.test(text)) return true;
+  // A service's key, an extended private key, a base58 key, a key file.
+  if (/^(sk|pk|rk|ghp|gho|ghs|xox[abp])[-_][A-Za-z0-9_-]{16,}$/.test(text)) return true;
+  if (/^xprv[1-9A-HJ-NP-Za-km-z]{50,}$/.test(text)) return true;
+  if (/^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(text)) return true;
+  if (/-----BEGIN[\s\S]*PRIVATE KEY/.test(text)) return true;
   const words = text.split(/\s+/);
   return [12, 15, 18, 21, 24].includes(words.length) && words.every((w) => /^[a-z]{3,8}$/.test(w));
 }
 
 /** Elements that are an item of a list by what they are; others only when they look alike. */
 const ITEMS = 'li,tr,article,[role="listitem"],[role="article"],[role="row"],[role="option"]';
-/** Words on a control that say pressing it commits the person (page-agent-run.ts has the same). */
-const COMMITS =
-  /\b(submit|send|apply|pay|buy|purchase|order|checkout|confirm|delete|remove|publish|post|sign|transfer|withdraw|accept|hire|place bid|bid)\b/i;
+/** Words on a control that say pressing it commits the person (page-agent-run.ts uses the same). */
+export const COMMITS =
+  /\b(submit|send|apply|pay|payment|buy|purchase|order|checkout|confirm|delete|remove|publish|post|sign|transfer|withdraw|deposit|accept|approve|authorize|authorise|hire|place bid|bid|donate|subscribe|unsubscribe|book|reserve|reply|swap|stake|mint|claim|bridge)\b/i;
+/** A field or form that only looks something up: Enter there commits the person to nothing. */
+export const SEARCHES = /search|find|filter|query|look ?up/i;
 const HEADINGS = 'h1,h2,h3,h4,h5,h6,[role="heading"],legend';
 const EDITABLE = '[contenteditable=""],[contenteditable="true"],[role="textbox"]';
 
@@ -2112,6 +2135,38 @@ export function createPageAgent(
     }
   }
 
+  /** What an element is and reads as the page has it now. */
+  const foundOf = (el: Element): FoundElement => {
+    const kind = kindOf(el);
+    const button = el as HTMLInputElement;
+    const sends =
+      (el.tagName === 'BUTTON' || el.tagName === 'INPUT') &&
+      (button.type === 'submit' || button.type === 'image') &&
+      Boolean(button.form ?? el.closest('form'));
+    const form = el.closest('form,[role="search"]');
+    return {
+      kind,
+      type: sends ? 'submit' : clean(el.getAttribute('type'), 30),
+      name: clean(el.getAttribute('name'), 300) ?? clean(el.id, 300),
+      label: labelOf(el, kind ?? 'other', 300),
+      placeholder: clean(el.getAttribute('placeholder'), 300),
+      text: textOf(el, 300),
+      searches:
+        Boolean(el.closest('[role="search"]')) ||
+        (el as HTMLInputElement).type === 'search' ||
+        SEARCHES.test(
+          [
+            form?.getAttribute('role'),
+            form?.getAttribute('name'),
+            form?.id,
+            form?.getAttribute('action'),
+          ]
+            .filter(Boolean)
+            .join(' '),
+        ),
+    };
+  };
+
   function replayStep(request: ReplayStepRequest): ReplayStepResult {
     const answer = (
       state: ReplayStepResult['state'],
@@ -2158,7 +2213,7 @@ export function createPageAgent(
     if (secret) return answer('failed', secret, el);
     const refusal = blocked(el, { action: kind, control: true });
     if (refusal) return answer('waiting', refusal, el);
-    if (request.probe) return answer('done', null, el);
+    if (request.probe) return { ...answer('done', null, el), found: foundOf(el) };
 
     const expected = kind === 'click' ? (request.expectChecked ?? null) : null;
     let result: PageActionResult;

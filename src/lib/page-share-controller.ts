@@ -62,14 +62,17 @@ import {
   dataUrlBytes,
   findTab,
   forServer,
+  heldAfterRefusal,
   isControlCommand,
   isFreshCommand,
+  isSignInRefusal,
   PAGE_CONTROL,
   PAGE_SHARE,
   restrictedReason,
   SeenCommands,
   stopPublish,
   toTabInputs,
+  type RefusedSignIn,
 } from './page-share';
 import {
   ALL_SITES,
@@ -132,6 +135,8 @@ export class PageShareController {
   /** The tab the last publish named as shared: where "highlight" acts. */
   private sharedTabId: number | null = null;
   private commands: { client: Client; key: string } | null = null;
+  /** The server refused this sign-in: nothing is sent with it again for a while (page-share.ts). */
+  private refused: RefusedSignIn | null = null;
   private readonly seen = new SeenCommands();
   private seenLoaded: Promise<void> | null = null;
   /** Commands run one after another: the page changes under each. */
@@ -169,6 +174,7 @@ export class PageShareController {
     if (this.running) return;
     this.running = true;
     this.lastSent = null; // the first publish always carries the capture
+    this.refused = null;
     this.followTabId = null;
     this.sharedTabId = null;
     this.level = 'browsers';
@@ -263,7 +269,7 @@ export class PageShareController {
     if (Date.now() - this.lookReadAt < 60_000) return;
     this.lookReadAt = Date.now();
     const session = await this.session();
-    if (!session) return;
+    if (!session || heldAfterRefusal(this.refused, session.accessToken, Date.now())) return;
     await browserControlLook(session.serverUrl, session.accessToken).then(
       (look) => {
         this.look = cleanLook(look);
@@ -300,6 +306,7 @@ export class PageShareController {
   /** Sign-in or server changed: reconnect the command channel at the next tick. */
   onSessionChanged() {
     this.closeCommands();
+    this.refused = null;
     this.lastSent = null;
     this.level = 'browsers';
     this.onBrowserEvent();
@@ -359,6 +366,8 @@ export class PageShareController {
       });
       return;
     }
+    // Refused a moment ago: the same sign-in is not sent again until the person signs in anew.
+    if (heldAfterRefusal(this.refused, session.accessToken, Date.now())) return;
     const identity = await browserIdentity();
     this.ensureCommands(session, identity.browserId);
 
@@ -398,7 +407,7 @@ export class PageShareController {
     const { input, sent } = buildPublish({
       controlAllowed: await pageControlItem.getValue(),
       version: this.version,
-      tabs: toTabInputs(tabs),
+      tabs: toTabInputs(tabs, shared?.id ?? null),
       shared: shared?.id !== undefined ? { tabId: shared.id } : null,
       problem,
       snapshot,
@@ -420,11 +429,18 @@ export class PageShareController {
     } catch (err) {
       this.lastSent = null; // resend the capture next time
       const text = message(err);
+      const refusal = isSignInRefusal(text);
+      if (refusal) {
+        // Asking again every few seconds changes nothing: wait for a new sign-in.
+        this.refused = {
+          accessToken: session.accessToken,
+          until: Date.now() + PAGE_SHARE.refusedRetryMs,
+        };
+        this.closeCommands();
+      }
       await this.setStatus({
         problem,
-        error: /unauthori[sz]ed/i.test(text)
-          ? 'The server refused the sign-in: sign in again'
-          : text,
+        error: refusal ? 'The server refused the sign-in: sign in again' : text,
       });
       return;
     }
