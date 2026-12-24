@@ -16,12 +16,13 @@
  * What touches the browser and the server is passed in (`ReplayDeps`), so
  * this file is the sequence and its checks, and nothing else.
  */
-import type { ReplayStepRequest, ReplayStepResult } from './page-agent';
+import type { FoundElement, ReplayStepRequest, ReplayStepResult } from './page-agent';
 import {
   cleanRepairStep,
   isWebAddress,
   PAGE_REPLAY,
   sameShape,
+  sameSite,
   targetWords,
   type RepairAnswer,
   type ReplayPlan,
@@ -148,7 +149,12 @@ async function budget(deps: StepDeps): Promise<string | null> {
 }
 
 /** Waits for the page to be at an address like the one the recording was at. */
-async function arrive(expected: string, deps: StepDeps, loadMs = 0): Promise<StepOutcome> {
+async function arrive(
+  expected: string,
+  deps: StepDeps,
+  loadMs = 0,
+  there: (expected: string, actual: string | null) => boolean = sameShape,
+): Promise<StepOutcome> {
   const started = deps.now();
   for (;;) {
     const halted = await deps.halted();
@@ -157,7 +163,7 @@ async function arrive(expected: string, deps: StepDeps, loadMs = 0): Promise<Ste
     if (!at) return { ok: false, message: 'The shared tab was closed' };
     const actual = at.url;
     const waited = deps.now() - started;
-    if (!at.loading && sameShape(expected, actual)) return { ok: true, message: null };
+    if (!at.loading && there(expected, actual)) return { ok: true, message: null };
     if (at.loading ? waited > loadMs + PAGE_REPLAY.urlMs : waited > PAGE_REPLAY.urlMs) {
       return {
         ok: false,
@@ -170,7 +176,16 @@ async function arrive(expected: string, deps: StepDeps, loadMs = 0): Promise<Ste
   }
 }
 
-export async function openStep(step: ReplayStep, deps: StepDeps): Promise<StepOutcome> {
+/**
+ * Opens an address and waits for the page. A recorded step arrives at an
+ * address like the one its recording reached. `anywhereOnSite` is for a step
+ * nobody recorded (a guided run's `open`): the site may send it on.
+ */
+export async function openStep(
+  step: ReplayStep,
+  deps: StepDeps,
+  options: { anywhereOnSite?: boolean } = {},
+): Promise<StepOutcome> {
   if (!isWebAddress(step.value)) return { ok: false, message: 'That is not a web address' };
   const halted = await budget(deps);
   if (halted) return { halted };
@@ -181,11 +196,23 @@ export async function openStep(step: ReplayStep, deps: StepDeps): Promise<StepOu
   }
   await deps.sleep(PAGE_REPLAY.retryMs);
   // Where the recording ended up after opening it (a redirect), else the address itself.
-  const arrived = await arrive(step.expectUrl ?? step.value, deps, PAGE_REPLAY.loadMs);
+  const arrived =
+    options.anywhereOnSite && !step.expectUrl
+      ? await arrive(step.value, deps, PAGE_REPLAY.loadMs, sameSite)
+      : await arrive(step.expectUrl ?? step.value, deps, PAGE_REPLAY.loadMs);
   return 'ok' in arrived && arrived.ok ? { ok: true, message: `Opened ${step.value}` } : arrived;
 }
 
-export async function actStep(step: ReplayStep, deps: StepDeps): Promise<StepOutcome> {
+/**
+ * Finds a step's element, then does the step. `before` is asked in between,
+ * with what the element found is and reads now: it may end the step instead
+ * (the person said no), or return null to go on.
+ */
+export async function actStep(
+  step: ReplayStep,
+  deps: StepDeps,
+  options: { before?: (found: FoundElement | undefined) => Promise<StepOutcome | null> } = {},
+): Promise<StepOutcome> {
   const manual = step.kind === 'manual';
   const request = {
     kind: step.kind,
@@ -255,6 +282,8 @@ export async function actStep(step: ReplayStep, deps: StepDeps): Promise<StepOut
   }
 
   if (!manual) {
+    const instead = await options.before?.(done.found);
+    if (instead) return instead;
     const halted = await budget(deps);
     if (halted) return { halted };
     let result: ReplayStepResult | null;

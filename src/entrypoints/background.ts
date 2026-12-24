@@ -1,5 +1,6 @@
 import { browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
+import { storage } from 'wxt/utils/storage';
 
 import { signInWithPassword } from '@/lib/api';
 import { onMessage, type ActionResponse } from '@/lib/messaging';
@@ -13,7 +14,7 @@ import {
   pageSharingItem,
 } from '@/lib/page-share-state';
 import { pingServer } from '@/lib/ping';
-import { hasNewerBuildOnDisk } from '@/lib/self-update';
+import { hasNewerBuildOnDisk, workInProgress } from '@/lib/self-update';
 import {
   compareVersions,
   describeNativeError,
@@ -37,8 +38,20 @@ export default defineBackground(() => {
   // Self-hosted updates (docs/releasing.md): Chrome downloads a new version
   // but only switches to it once no extension page is open. The side panel
   // may stay open for hours, so apply the update at once.
-  browser.runtime.onUpdateAvailable.addListener(() => {
+  // Never in the middle of a run, a replay or a recording: it waits for that to end.
+  const APPLY_UPDATE_ALARM = 'apply-update';
+  const reloadWhenFree = async () => {
+    if (await busyWithWork()) return false;
     browser.runtime.reload();
+    return true;
+  };
+  browser.runtime.onUpdateAvailable.addListener(() => {
+    void reloadWhenFree().then(async (reloaded) => {
+      if (reloaded) return;
+      // Session storage is emptied by the reload, so the alarm cannot reload twice.
+      await updateWaitingItem.setValue(true);
+      await browser.alarms.create(APPLY_UPDATE_ALARM, { periodInMinutes: 1 });
+    });
   });
 
   // Unpacked install (Windows): a scheduled task copies each release into
@@ -49,19 +62,31 @@ export default defineBackground(() => {
     void browser.alarms.create(SELF_UPDATE_ALARM, { periodInMinutes: 5, delayInMinutes: 1 });
   });
   browser.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === APPLY_UPDATE_ALARM) {
+      void updateWaitingItem.getValue().then((waiting) => {
+        if (waiting) void reloadWhenFree();
+        else void browser.alarms.clear(APPLY_UPDATE_ALARM);
+      });
+      return;
+    }
     if (alarm.name !== SELF_UPDATE_ALARM) return;
     void hasNewerBuildOnDisk({
       runningVersion: browser.runtime.getManifest().version,
       // manifest.json is not in WXT's typed public paths, but it is served.
       manifestUrl: new URL('/manifest.json', location.origin).toString(),
     }).then((newer) => {
-      if (newer) browser.runtime.reload();
+      // Asked again at the next check while something is in progress.
+      if (newer) void reloadWhenFree();
     });
   });
 
   // Page sharing (SECURITY.md): only while the side panel's switch is on.
   // The switch lives in storage, so a restarted worker picks sharing up again.
   const pageShare = new PageShareController();
+  // "Allow page control" is agreed to for one sitting: a browser started anew starts without it.
+  browser.runtime.onStartup.addListener(() => {
+    void pageControlItem.setValue(false);
+  });
   void closeLostReplay();
   void closeLostAgentRun();
   void pageSharingItem.getValue().then((on) => {
@@ -283,6 +308,19 @@ async function updateThroughChrome(): Promise<UpdateNowResult> {
 
 /** The outcome of something the side panel asked for, with a message fit to show. */
 /** A replay does not outlive the worker that ran it: what storage still calls running has stopped. */
+/** A downloaded update waits for work in progress to end. Gone after the reload that applies it. */
+const updateWaitingItem = storage.defineItem<boolean>('session:updateWaiting', { fallback: false });
+
+/** Whether a run, a replay or a recording is in progress: an update waits for it. */
+async function busyWithWork() {
+  const [run, replay, recording] = await Promise.all([
+    pageAgentRunItem.getValue(),
+    pageReplayItem.getValue(),
+    pageRecordingItem.getValue(),
+  ]);
+  return workInProgress({ run, replay, recording });
+}
+
 async function closeLostAgentRun() {
   const run = await pageAgentRunItem.getValue();
   if (run?.status === 'running')

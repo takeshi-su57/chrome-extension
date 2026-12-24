@@ -161,6 +161,27 @@ export function sameShape(expected: string, actual: string | null | undefined): 
   return want !== null && want === urlShape(actual);
 }
 
+/**
+ * True when the page is on the site an address names, wherever on it: a
+ * site sends an address on (to "www.", to https, to a path of its own),
+ * and a step taught in words has no recording that says where to.
+ */
+export function sameSite(expected: string, actual: string | null | undefined): boolean {
+  const host = (url: string | null | undefined) => {
+    try {
+      const parsed = new URL(url ?? '');
+      if (!/^https?:$/.test(parsed.protocol)) return null;
+      return `${parsed.hostname.toLowerCase().replace(/^www\./, '')}:${parsed.port}`;
+    } catch {
+      return null;
+    }
+  };
+  const want = host(expected);
+  if (want === null || want !== host(actual)) return false;
+  // A page asked for over https that ended up on http did not arrive.
+  return !(expected.startsWith('https:') && !(actual ?? '').startsWith('https:'));
+}
+
 const text = (value: unknown, max: number): string | null =>
   typeof value === 'string' && value ? value.slice(0, max) : null;
 

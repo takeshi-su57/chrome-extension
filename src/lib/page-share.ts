@@ -22,7 +22,30 @@ export const PAGE_SHARE = {
   maxScreenshotBytes: 1_500_000,
   /** JPEG qualities tried in turn until the screenshot fits. */
   jpegQualities: [70, 50, 35] as const,
+  /** After the server refused the sign-in, the same sign-in is tried again only this often. */
+  refusedRetryMs: 5 * 60_000,
 } as const;
+
+/** A sign-in the server refused, and when it may be tried again. */
+export interface RefusedSignIn {
+  accessToken: string;
+  until: number;
+}
+
+/** Whether a server's answer says the sign-in is not accepted. */
+export const isSignInRefusal = (text: string): boolean => /unauthori[sz]ed/i.test(text);
+
+/**
+ * Whether nothing is sent for now: the server refused this very sign-in a
+ * moment ago. A new sign-in, or the wait being over, sends again.
+ */
+export function heldAfterRefusal(
+  refused: RefusedSignIn | null,
+  accessToken: string,
+  now: number,
+): boolean {
+  return refused !== null && refused.accessToken === accessToken && now < refused.until;
+}
 
 /** Minimal shape of chrome.tabs.Tab that we use. */
 export interface TabLike {
@@ -79,15 +102,28 @@ export function restrictedReason(url: string | undefined): string | null {
   return RESTRICTED.find((r) => r.test(parsed))?.why ?? null;
 }
 
-/** Tabs as the server takes them: ones with an id, in window then tab order. */
-export function toTabInputs(tabs: TabLike[]): BrowserTabInput[] {
+/** An address without its query and fragment: those may hold a token or what was searched for. */
+export function withoutQuery(url: string): string {
+  const at = url.search(/[?#]/);
+  return at < 0 ? url : url.slice(0, at);
+}
+
+/**
+ * Tabs as the server takes them: ones with an id, in window then tab order.
+ * Only the shared tab's address goes whole; the others go without their
+ * query and fragment.
+ */
+export function toTabInputs(tabs: TabLike[], sharedTabId: number | null = null): BrowserTabInput[] {
   return tabs
     .filter((t): t is TabLike & { id: number } => typeof t.id === 'number' && t.id >= 0)
     .map((t) => ({
       tabId: t.id,
       windowId: t.windowId,
       title: (t.title ?? '').slice(0, 500),
-      url: (t.url ?? t.pendingUrl ?? '').slice(0, 2_000),
+      url: (t.id === sharedTabId
+        ? (t.url ?? t.pendingUrl ?? '')
+        : withoutQuery(t.url ?? t.pendingUrl ?? '')
+      ).slice(0, 2_000),
       active: t.active,
       favIconUrl:
         t.favIconUrl && /^https?:/.test(t.favIconUrl) ? t.favIconUrl.slice(0, 2_000) : null,

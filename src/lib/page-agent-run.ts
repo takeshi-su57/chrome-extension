@@ -10,6 +10,7 @@
  * read. Never a selector, HTML or code. What the server sent is data: it is
  * checked here before anything is done with it.
  */
+import { COMMITS, SEARCHES, type FoundElement } from './page-agent';
 import { isWebAddress, PAGE_REPLAY, type ReplayStatus, type ReplayTarget } from './page-replay';
 
 export const PAGE_AGENT_RUN = {
@@ -23,6 +24,8 @@ export const PAGE_AGENT_RUN = {
   confirmMs: 5 * 60_000,
   /** While waiting for the person, the server hears this often that the run is alive. */
   heartbeatMs: 60_000,
+  /** The pause before a step is slept in pieces this long: a stop is noticed between them. */
+  pausePieceMs: 5_000,
   /**
    * Between two actions: the page reacts to one before the next. The server
    * sends the pause the agent is set to (3 to 10 seconds unless changed);
@@ -113,21 +116,65 @@ export interface PageAgentRunState {
 const cut = (value: unknown, max: number): string | null =>
   typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null;
 
-/** Words on a control that say pressing it commits the person to something. */
-const CONSEQUENTIAL =
-  /\b(submit|send|apply|pay|buy|purchase|order|checkout|confirm|delete|remove|publish|post|sign|transfer|withdraw|accept|hire|place bid|bid)\b/i;
+/** What a step does, as far as it matters for asking the person first. */
+type Doing = { kind: string; value?: string | null };
+
+/** Enter in a field sends its form, or the message in a chat box: only a field that looks something up is let through. */
+function entersText(
+  target: Pick<ReplayTarget, 'kind' | 'label' | 'placeholder' | 'name'>,
+  doing: Doing | undefined,
+  searches = false,
+): boolean {
+  if (doing?.kind !== 'press' || (doing.value ?? '').trim().toLowerCase() !== 'enter') return false;
+  if (target.kind !== 'input' && target.kind !== 'textarea') return false;
+  return !(
+    searches ||
+    SEARCHES.test([target.label, target.placeholder, target.name].filter(Boolean).join(' '))
+  );
+}
 
 /**
  * Whether pressing this control looks like it sends, pays for or deletes
  * something. The server marks such steps `confirm`; this extension decides
- * for itself too, so the person is asked whatever the server said.
+ * for itself too, so the person is asked whatever the server said. With
+ * `doing`, Enter pressed in a field counts as well.
  */
-export function looksConsequential(target: ReplayTarget | null): boolean {
+export function looksConsequential(target: ReplayTarget | null, doing?: Doing): boolean {
   if (!target) return false;
   return (
     target.type === 'submit' ||
-    CONSEQUENTIAL.test([target.label, target.text, target.name].filter(Boolean).join(' '))
+    COMMITS.test([target.label, target.text, target.name].filter(Boolean).join(' ')) ||
+    entersText(target, doing)
   );
+}
+
+/**
+ * The same question about the element a step found on the page: what it
+ * is now, not what the step said of it. A button found by its name may read
+ * "Place order" today, and a plain "Next" may be the one that sends the
+ * form. A button that only searches is let through.
+ *
+ * Its words count only where they are news: when they are the label the
+ * step gave, that label was judged already. The title link of an item of a
+ * list ("the first job") reads whatever the job is called, and following
+ * it commits nobody: it is not judged by its words.
+ */
+export function foundLooksConsequential(
+  found: FoundElement | undefined,
+  doing: Doing,
+  said: ReplayTarget | null = null,
+): boolean {
+  if (!found) return false;
+  if (doing.kind !== 'click' && doing.kind !== 'press') return false;
+  const reads = [found.label, found.text, found.name].filter(Boolean).join(' ');
+  const same = (a: string | null, b: string | null) =>
+    (a ?? '').trim().toLowerCase() === (b ?? '').trim().toLowerCase();
+  const unnamedLink = found.kind === 'link' && !said?.label;
+  const news = !unnamedLink && !(said?.label && same(said.label, found.label));
+  if (news && COMMITS.test(reads)) return true;
+  const searches = found.searches || SEARCHES.test(reads);
+  if (found.type === 'submit') return !searches;
+  return entersText({ ...found, kind: found.kind ?? '' }, doing, searches);
 }
 
 function cleanTarget(raw: unknown): ReplayTarget | null {
@@ -171,6 +218,11 @@ export function cleanAction(raw: unknown): RunAction | string {
   const value = cut(from.value, PAGE_REPLAY.maxValueChars);
   const target = cleanTarget(from.target);
   const acts = (PAGE_ACTION_KINDS as readonly string[]).includes(kind);
+  // Never less careful than the server: a control that commits the person always waits for them.
+  // What its owner marked waits too, whatever kind of step it is.
+  const confirm =
+    (acts && looksConsequential(target, { kind, value })) ||
+    (from.confirm === true && (acts || ['open', 'tab', 'read', 'highlight'].includes(kind)));
   if (kind === 'open' && !isWebAddress(value))
     return 'That step opens something that is not a web address';
   if (kind === 'tab' && !value) return 'That step does not say which tab to switch to';
@@ -216,8 +268,7 @@ export function cleanAction(raw: unknown): RunAction | string {
           : null,
     // A highlight may name where to start looking for its text.
     target: acts || kind === 'highlight' ? target : null,
-    // Never less careful than the server: a control that commits the person always waits for them.
-    confirm: acts && (from.confirm === true || looksConsequential(target)),
+    confirm,
     fields,
     seconds: kind === 'rest' ? (seconds ?? 5) : null,
     pauseMs:
@@ -225,11 +276,7 @@ export function cleanAction(raw: unknown): RunAction | string {
         ? null
         : [pauseLow * 1_000, Math.max(pauseLow, pauseHigh ?? pauseLow) * 1_000],
     message: kind === 'ask' ? (cut(from.message, PAGE_AGENT_RUN.maxMessageChars) ?? null) : null,
-    ...recordedChecks(
-      from,
-      acts || kind === 'open',
-      acts && (from.confirm === true || looksConsequential(target)),
-    ),
+    ...recordedChecks(from, acts || kind === 'open', confirm),
   };
 }
 

@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { cleanAction, looksConsequential, type RunAction } from './page-agent-run';
+import {
+  cleanAction,
+  foundLooksConsequential,
+  looksConsequential,
+  type RunAction,
+} from './page-agent-run';
 
 const target = (label: string, more: object = {}) => ({ kind: 'button', label, ...more });
 const action = (patch: object) => ({
@@ -144,6 +149,32 @@ describe('cleanAction', () => {
     );
   });
 
+  it('asks before Enter in a field, which sends its form, unless the field only searches', () => {
+    const enter = (field: object) => ok({ kind: 'press', value: 'Enter', target: field }).confirm;
+    expect(enter({ kind: 'input', label: 'Message' })).toBe(true);
+    expect(enter({ kind: 'textarea', label: 'Write a reply' })).toBe(true);
+    expect(enter({ kind: 'input', label: 'Email', name: 'email' })).toBe(true);
+    expect(enter({ kind: 'input', label: 'Search jobs' })).toBe(false);
+    expect(enter({ kind: 'input', placeholder: 'Filter by name' })).toBe(false);
+    expect(enter({ kind: 'input', name: 'q', label: 'Find a repository' })).toBe(false);
+    // Another key in the same field commits nobody; nor does typing there.
+    expect(
+      ok({ kind: 'press', value: 'Tab', target: { kind: 'input', label: 'Message' } }).confirm,
+    ).toBe(false);
+    expect(
+      ok({ kind: 'type', value: 'hi', target: { kind: 'input', label: 'Message' } }).confirm,
+    ).toBe(false);
+  });
+
+  it('waits for the person at an open, a tab switch or a read its owner marked', () => {
+    const open = { kind: 'open', value: 'https://a.example/logout', target: null };
+    expect(ok({ ...open, confirm: true }).confirm).toBe(true);
+    expect(ok({ kind: 'tab', value: 'a.example', target: null, confirm: true }).confirm).toBe(true);
+    expect(ok({ kind: 'read', target: null, confirm: true }).confirm).toBe(true);
+    // A rest or a question of its own never does: there is nothing to agree to.
+    expect(ok({ kind: 'rest', seq: 0, target: null, confirm: true }).confirm).toBe(false);
+  });
+
   it('keeps the fields of a read by name, with where each is on the page', () => {
     const cleaned = ok({
       kind: 'read',
@@ -192,5 +223,89 @@ describe('looksConsequential', () => {
     for (const label of ['Next', 'Show more', 'Save search', 'Applications'])
       expect(of(label)).toBe(false);
     expect(looksConsequential(null)).toBe(false);
+  });
+});
+
+describe('the words that commit a person', () => {
+  const base = ok({}).target;
+  const of = (label: string) => looksConsequential(base ? { ...base, label } : null);
+  it('include paying, approving, subscribing and what a wallet asks', () => {
+    for (const label of [
+      'Payment',
+      'Donate',
+      'Subscribe',
+      'Unsubscribe',
+      'Book now',
+      'Reserve a table',
+      'Reply',
+      'Approve',
+      'Authorize app',
+      'Deposit',
+      'Swap',
+      'Stake',
+      'Mint',
+      'Claim rewards',
+      'Bridge',
+    ])
+      expect(of(label)).toBe(true);
+    for (const label of ['Bookmarks', 'Signal', 'Postcode', 'Mistake', 'Reclaimed'])
+      expect(of(label)).toBe(false);
+  });
+});
+
+describe('foundLooksConsequential', () => {
+  const found = (patch: object) => ({
+    kind: 'button',
+    type: null,
+    name: null,
+    label: null,
+    placeholder: null,
+    text: null,
+    searches: false,
+    ...patch,
+  });
+  const click = { kind: 'click' };
+  it('goes by what the element reads on the page now', () => {
+    expect(foundLooksConsequential(found({ label: 'Place order' }), click)).toBe(true);
+    expect(foundLooksConsequential(found({ label: 'Next' }), click)).toBe(false);
+    expect(foundLooksConsequential(undefined, click)).toBe(false);
+  });
+  it('asks before the button that sends its form, but not before one that searches', () => {
+    expect(foundLooksConsequential(found({ label: 'Next', type: 'submit' }), click)).toBe(true);
+    expect(foundLooksConsequential(found({ label: 'Search', type: 'submit' }), click)).toBe(false);
+    expect(
+      foundLooksConsequential(found({ label: 'Go', type: 'submit', searches: true }), click),
+    ).toBe(false);
+  });
+  it('asks before Enter in a field that is not a search box', () => {
+    const enter = { kind: 'press', value: 'Enter' };
+    expect(foundLooksConsequential(found({ kind: 'input', label: 'Message' }), enter)).toBe(true);
+    expect(
+      foundLooksConsequential(found({ kind: 'input', label: 'Jobs', searches: true }), enter),
+    ).toBe(false);
+  });
+  it('does not judge again the words the step itself gave, nor the title of an item of a list', () => {
+    const said = (label: string | null) => ({ ...(ok({}).target as object), label }) as never;
+    // The step said "Save order" and was not held for it by the server's own words: not news.
+    expect(
+      foundLooksConsequential(found({ label: 'Order history' }), click, said('Order history')),
+    ).toBe(false);
+    // Found by its name, reading something else: news.
+    expect(foundLooksConsequential(found({ label: 'Place order' }), click, said('Continue'))).toBe(
+      true,
+    );
+    // "The first job": its title is whatever the job is called.
+    expect(
+      foundLooksConsequential(
+        found({ kind: 'link', label: 'Order management no. 1' }),
+        click,
+        said(null),
+      ),
+    ).toBe(false);
+    // A button of an item named by place only is still judged.
+    expect(foundLooksConsequential(found({ label: 'Delete' }), click, said(null))).toBe(true);
+  });
+  it('leaves typing and choosing alone', () => {
+    expect(foundLooksConsequential(found({ label: 'Send' }), { kind: 'type' })).toBe(false);
   });
 });

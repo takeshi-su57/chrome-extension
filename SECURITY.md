@@ -6,7 +6,8 @@ is a lot of power, so these rules hold from the first commit.
 ## Permissions
 
 - Ask for the least. The manifest grants only `storage`, `sidePanel`,
-  `alarms` (the 5-minute self-update check for unpacked installs),
+  `alarms` (the 5-minute self-update check for unpacked installs, and the
+  wait of a downloaded update for a run, replay or recording to end),
   `nativeMessaging` (the Windows "Update now" helper), `scripting` (page
   sharing reads the shared tab's text and element list, outlines an element
   and, with "Allow page control" on, clicks and types, and while the person
@@ -60,11 +61,17 @@ is a lot of power, so these rules hold from the first commit.
   sign-in token says whose browser it is.
 - Only while the switch is on, every 5 seconds and when tabs or windows
   change, the background sends to the signed-in LuckyPlans server: the open
-  tabs of normal windows (title, address, favicon address), and for the
+  tabs of normal windows (title, address, favicon address; the address of
+  every tab but the shared one goes without its query and fragment, which
+  may hold a token or what was searched for), and for the
   shared tab a JPEG screenshot of its visible part and its text (`document.body.innerText`, at most 200,000
   characters) and a list of its forms, fields, buttons and links (at most
   400; see "Page elements" below). They are sent only when they changed.
   Nothing is captured or sent while the switch is off.
+- When the server refuses the sign-in (it ran out, or was withdrawn), nothing
+  is sent with it again until the person signs in anew or turns sharing off
+  and on; the same sign-in is tried once more every 5 minutes at most. The
+  side panel says "sign in again" meanwhile.
 - The shared tab is the last tab the user switched to, or picked in the web
   app, that is not LuckyPlans itself (`luckyplans.xyz`, or a local build's
   Extension zone): going back to the LuckyPlans tab keeps the page shared
@@ -125,7 +132,8 @@ so every layer has its own check.
 - **Consent.** A second switch, "Allow page control", off by default, shown
   only while sharing is on. Only the person at the browser can turn it on
   (stored in `storage.local` as `pageControl`); it is turned off whenever
-  sharing stops, including an admin's "pause". The server is told whether it
+  sharing stops, including an admin's "pause", and whenever the browser
+  starts: it is agreed to for one sitting, while sharing resumes. The server is told whether it
   is on, and refuses control commands while it is off; the extension checks
   again, and so does the page agent.
 - **Who can ask.** Admins, through the web app. The page assistant reads
@@ -137,9 +145,12 @@ so every layer has its own check.
   - nothing is typed into a password field, a field whose `autocomplete` is a
     card, password or one-time-code token, or a field whose name, id, label
     or placeholder reads like a secret (password, seed, recovery, private
-    key, CVV, card number, OTP, PIN);
-  - text that looks like a private key (64 hex characters) or a recovery
-    phrase (12 to 24 short lowercase words) is not typed anywhere;
+    key, CVV, card number, OTP, PIN, a verification, security or one-time
+    code, an API key or access token, SSN, IBAN, account number; the list is
+    `SECRET_NAME` in `page-agent.ts`, the same as the server's);
+  - text that looks like a private key (64 hex characters, a base58 or
+    `xprv` key, a key file, a service key such as `sk-…` or `ghp_…`) or a
+    recovery phrase (12 to 24 short lowercase words) is not typed anywhere;
   - hidden, disabled and read-only elements are not acted on, nor one that
     something else covers (a dialog on top), nor one whose label is no longer
     the one the request was made for (a button that now says "Confirm
@@ -362,6 +373,10 @@ every guard of page control are as for a replay. What is particular:
   addresses, an element only as a description (kind, label, position among
   its likes), every text cut to size. No selector, HTML or code is taken,
   and an action of a kind this version does not know ends the run.
+  An `open` of a taught step has arrived when the tab is on the site the
+  address names (with or without "www.", never from https down to http),
+  wherever the site sent it on to; a step learned from a recording is held
+  to the address its recording reached.
 - **Highlighting text.** A `highlight` step names text the page shows (or
   "first words … last words") and, optionally, an element to start looking
   from. The page agent finds it in the rendered text (hidden elements,
@@ -386,7 +401,13 @@ every guard of page control are as for a replay. What is particular:
   this one** or five minutes without an answer count as "no", and the step
   is reported as not done. The extension decides this by the control's own
   label as well as by what the server says, so a server that forgot to mark
-  a step cannot make it go through unasked.
+  a step cannot make it go through unasked. Three more things wait the same
+  way. Enter pressed in a field (it sends the form, or the message in a chat
+  box), unless the field only searches. A control that, as the page has it
+  when the step is about to be done, reads like one of those words or is the
+  button that sends its form (not a search form): a step that said "Next" and
+  finds "Place order", or a button found by its name. And an `open`, a
+  switch of tabs or a `read` the owner marked.
 - **Reading.** For a `read` step the page agent returns the text of the
   elements the step describes (`read` in `page-agent.ts`), with the cursor
   visiting each so the person sees what is taken. A field that takes a
@@ -411,7 +432,8 @@ every guard of page control are as for a replay. What is particular:
   control" or sharing, another tab becoming the shared one, or the server
   not answering five times in a row: the extension stops before its next
   action and tells the server. A run does not survive a restart of the
-  extension and never resumes by itself.
+  extension and never resumes by itself. An update of the extension waits
+  for a run, a replay or a recording to end before it reloads.
 
 ## Secrets
 

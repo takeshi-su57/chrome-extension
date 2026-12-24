@@ -194,7 +194,7 @@ export function PageSharingCard({ agentsUrl }: { agentsUrl: string | null }) {
             Nothing is ever typed into password, card or code fields. Each action shows a notice on
             the page and is listed in this panel. Your agents&apos; workflows, and a replay of one
             of your own recordings, also run under this switch, started by you in the web app. It
-            turns off when sharing stops.
+            turns off when sharing stops, and each time the browser starts.
           </p>
         </Fold>
       </div>

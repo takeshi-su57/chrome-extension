@@ -32,3 +32,18 @@ export async function hasNewerBuildOnDisk({
     return false;
   }
 }
+
+/**
+ * Whether a reload now would cut something short: a run or a replay acting
+ * on the page (a step done and never reported), or a recording whose last
+ * events are still in memory. An update waits for it to end.
+ */
+export function workInProgress(state: {
+  run: { status: string } | null;
+  replay: { status: string } | null;
+  recording: unknown;
+}): boolean {
+  return (
+    state.run?.status === 'running' || state.replay?.status === 'running' || state.recording != null
+  );
+}
