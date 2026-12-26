@@ -153,6 +153,7 @@ export function isLuckyPlansApp(tab: TabLike): boolean {
   }
   if (url.hostname === 'luckyplans.xyz' || url.hostname.endsWith('.luckyplans.xyz')) return true;
   // A local or preview build of the web app: its title and the zone's path.
+  // The title is "LuckyPlans"; the pattern also takes the earlier "LuckyPlan", which older builds still carry.
   return /^LuckyPlan/.test(tab.title ?? '') && /^\/extension(\/|$)/.test(url.pathname);
 }
 
