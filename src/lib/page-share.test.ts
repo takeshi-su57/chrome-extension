@@ -195,7 +195,7 @@ describe('isLuckyPlansApp', () => {
     expect(isLuckyPlansApp(tab({ url: 'https://app.luckyplans.xyz/extension' }))).toBe(true);
     expect(isLuckyPlansApp(tab({ url: 'https://luckyplans.xyz/' }))).toBe(true);
     expect(
-      isLuckyPlansApp(tab({ url: 'http://localhost:3105/extension', title: 'LuckyPlan' })),
+      isLuckyPlansApp(tab({ url: 'http://localhost:3105/extension', title: 'LuckyPlans' })),
     ).toBe(true);
     expect(
       isLuckyPlansApp(tab({ url: 'http://localhost:3105/extension', title: 'Other app' })),
